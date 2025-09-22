@@ -29,10 +29,15 @@ const SignupForm = () => {
       // console.log(data);
       
       let signupData = null;
-      if(imageFile){
+      console.log(imageFile);
+      
+      if(!imageFile){
+        console.log("Hello No file");
+        
         signupData = (await axios.post("https://chat-app-server-se59.onrender.com/api/v1/users/create", {...data})).data?.data;
       }else{
-        signupData = (await axios.post("https://chat-app-server-se59.onrender.com/api/v1/users/create", {...data}, {headers:{
+         console.log("Hello file is there");
+        signupData = (await axios.post("https://chat-app-server-se59.onrender.com/api/v1/users/create", {...data, pic:imageFile}, {headers:{
         'content-type': 'multipart/form-data'
       }})).data?.data;
       }
@@ -42,6 +47,8 @@ const SignupForm = () => {
      Cookies.set("chat-app-token", signupData?.token, {expires:2});
      setUser(signupData?.user);
      navigate("/");
+    // console.log(signupData);
+    
       
     } catch (error) {
       setError(error?.response?.data?.message);
