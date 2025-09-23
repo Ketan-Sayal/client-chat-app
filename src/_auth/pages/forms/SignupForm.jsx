@@ -29,14 +29,14 @@ const SignupForm = () => {
       // console.log(data);
       
       let signupData = null;
-      console.log(imageFile);
+      // console.log(imageFile);
       
       if(!imageFile){
-        console.log("Hello No file");
+        // console.log("Hello No file");
         
         signupData = (await axios.post("https://chat-app-server-se59.onrender.com/api/v1/users/create", {...data})).data?.data;
       }else{
-         console.log("Hello file is there");
+        //  console.log("Hello file is there");
         signupData = (await axios.post("https://chat-app-server-se59.onrender.com/api/v1/users/create", {...data, pic:imageFile}, {headers:{
         'content-type': 'multipart/form-data'
       }})).data?.data;
