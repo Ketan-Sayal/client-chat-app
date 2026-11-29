@@ -345,11 +345,11 @@ const SideBar = ({ onlineUsers, user }) => {
             }}
             title="Notifications"
             aria-label="Notifications"
-            className="relative p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            className="relative w-8 h-8 flex-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Bell className="w-4 h-4" strokeWidth={1.8} />
             {totalBellCount > 0 && (
-              <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--color-primary)] text-[var(--text-on-primary)] text-[9px] font-semibold flex-center tabular-nums">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--color-primary)] text-[var(--text-on-primary)] text-[10px] leading-none font-semibold flex-center tabular-nums ring-2 ring-[var(--bg-header)]">
                 {totalBellCount}
               </span>
             )}
@@ -360,7 +360,7 @@ const SideBar = ({ onlineUsers, user }) => {
             onClick={() => setShowGlobalSearch(true)}
             title="Search all messages"
             aria-label="Search all messages"
-            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            className="w-8 h-8 flex-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Search className="w-4 h-4" strokeWidth={1.8} />
           </button>
@@ -370,7 +370,7 @@ const SideBar = ({ onlineUsers, user }) => {
             onClick={() => setShowCreateGroup(true)}
             title="Create group chat"
             aria-label="Create group chat"
-            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            className="w-8 h-8 flex-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Users className="w-4 h-4" strokeWidth={1.8} />
           </button>
@@ -380,7 +380,7 @@ const SideBar = ({ onlineUsers, user }) => {
             onClick={toggleTheme}
             title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             aria-label="Toggle theme"
-            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            className="w-8 h-8 flex-center rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             {theme === "dark" ? (
               <Sun className="w-4 h-4" strokeWidth={1.8} />
@@ -394,7 +394,7 @@ const SideBar = ({ onlineUsers, user }) => {
             onClick={() => setShowProfileModal(true)}
             title="Profile & Settings"
             aria-label="Profile and settings"
-            className="ml-1 rounded-full cursor-pointer"
+            className="ml-0.5 w-8 h-8 flex-center rounded-full cursor-pointer"
           >
             <div className="w-8 h-8 rounded-full overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-secondary)] flex-center">
               <SafeAvatar
@@ -516,7 +516,7 @@ const SideBar = ({ onlineUsers, user }) => {
                 <span>{label}</span>
                 {badge > 0 && (
                   <span
-                    className={`px-1 rounded-full text-[9px] font-semibold tabular-nums ${
+                    className={`inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[10px] leading-none font-semibold tabular-nums ${
                       active
                         ? "bg-[var(--bg-surface)] text-[var(--color-primary)]"
                         : "bg-[var(--color-primary)] text-[var(--text-on-primary)]"
@@ -641,22 +641,20 @@ const SideBar = ({ onlineUsers, user }) => {
                       />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <h4 className="text-sm font-medium truncate text-[var(--text-primary)]">
-                          {group.name}
-                        </h4>
-                        {group.unreadCount > 0 && (
-                          <span className="shrink-0 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[var(--color-primary)] text-[var(--text-on-primary)] font-semibold text-[11px] tabular-nums">
-                            {group.unreadCount}
-                          </span>
-                        )}
-                      </div>
+                      <h4 className="text-sm font-medium truncate text-[var(--text-primary)]">
+                        {group.name}
+                      </h4>
                       <p className="text-xs text-[var(--text-secondary)] truncate mt-0.5">
                         {group.lastMessage?.message
                           ? `${group.lastMessage.user?.username || "Member"}: ${group.lastMessage.message}`
                           : `${group.members?.length || 0} members`}
                       </p>
                     </div>
+                    {group.unreadCount > 0 && (
+                      <span className="shrink-0 inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--color-primary)] text-[var(--text-on-primary)] font-semibold text-[11px] leading-none tabular-nums">
+                        {group.unreadCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
