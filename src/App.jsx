@@ -1,15 +1,13 @@
-import { Outlet } from "react-router-dom"
-
+import { Outlet } from "react-router-dom";
 
 function App() {
-
   return (
-    <div className="min-w-screen bg-slate-900 text-white scrollbar">
-      <main className="w-full h-full overflow-x-hidden">
-        <Outlet/>
+    <div className="min-h-dvh w-full bg-[var(--bg-app)] text-[var(--text-primary)] overflow-x-hidden transition-colors duration-200">
+      <main className="w-full min-h-dvh overflow-x-hidden">
+        <Outlet />
       </main>
     </div>
-  )
+  );
 }
 
-export default App
+export default App;

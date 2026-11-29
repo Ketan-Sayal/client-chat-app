@@ -1,17 +1,11 @@
-import React from 'react'
-import { Navigate, Outlet } from 'react-router-dom'
-// import { useAuthContext } from '../context/AuthContext'
+import { Outlet } from "react-router-dom";
 
 const RootLayout = () => {
-  // const {user} = useAuthContext();
-  // console.log(user);
-  
-    return(
-    <div className='min-h-screen w-screen'>
-      <Outlet/>
+  return (
+    <div className="h-dvh w-full overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
+      <Outlet />
     </div>
   );
+};
 
-}
-
-export default RootLayout
+export default RootLayout;

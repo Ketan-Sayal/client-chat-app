@@ -1,10 +1,14 @@
 import { io } from 'socket.io-client';
+import Cookies from 'js-cookie';
 import { config } from './config';
 
-// console.log(config.serverUrl);
+const rawUrl = config.serverUrl && config.serverUrl !== 'undefined' ? config.serverUrl.trim() : '';
+const URL = rawUrl || 'https://chat-app-server-se59.onrender.com';
 
-
-// "undefined" means the URL will be computed from the `window.location` object
-const URL = config.serverUrl;
-
-export const socket = io(URL, {withCredentials:true, autoConnect:true});
+export const socket = io(URL, {
+  withCredentials: true,
+  autoConnect: false,
+  auth: (cb) => {
+    cb({ token: Cookies.get('chat-app-token') || '' });
+  },
+});

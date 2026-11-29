@@ -1,14 +1,26 @@
-import React, { useEffect, useRef } from 'react'
+import { useEffect, useRef } from "react";
 
-const Video = ({localstream, className}) => {
-    const videoRef = useRef(null);
-    useEffect(()=>{
-        videoRef.current.srcObject = localstream;
-    }, [localstream])
+const Video = ({ localstream, className = "", muted = false }) => {
+  const videoRef = useRef(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.srcObject = localstream || null;
+    if (localstream) {
+      el.play().catch(() => {});
+    }
+  }, [localstream]);
+
   return (
-    <video ref={videoRef} autoPlay playsInline className={`rounded-md ${className}`}>
-    </video>
-  )
-}
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      className={className}
+    />
+  );
+};
 
-export default Video
+export default Video;
