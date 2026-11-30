@@ -35,11 +35,10 @@ const SignInForm = () => {
     setError("");
     try {
       const signInData = (
-        await apiClient.post(
-          "/api/v1/users/login",
-          { ...data },
-          { headers: { "content-type": "multipart/form-data" } }
-        )
+        await apiClient.post("/api/v1/users/login", {
+          email: data.email,
+          password: data.password,
+        })
       ).data?.data;
 
       if (signInData?.otpRequired && signInData?.challengeToken) {
