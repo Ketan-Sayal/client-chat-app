@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { X, Search, Calendar, User as UserIcon, MessageSquare } from "lucide-react";
 import { apiClient, formatTimeAgoOrClock } from "../../utils/api";
 import { useAuthContext } from "../../context/AuthContext";
+import { socket } from "../../server";
 
 const SearchMessagesModal = ({ onClose, initialUser2Id = "", initialGroupId = "" }) => {
   const { user, allUsers, groups, setUser2, setSelectedGroup } = useAuthContext();
@@ -42,6 +43,27 @@ const SearchMessagesModal = ({ onClose, initialUser2Id = "", initialGroupId = ""
     }, 300);
     return () => clearTimeout(timer);
   }, [query, senderId, startDate, endDate, runSearch]);
+
+  // Remove deleted messages immediately if deleted while search modal is open
+  useEffect(() => {
+    const removeById = (targetId) => {
+      if (!targetId) return;
+      const tid = targetId.toString();
+      setResults((prev) => prev.filter((m) => m._id?.toString() !== tid));
+    };
+    const onGlobalDeleted = ({ message, messageId }) => {
+      removeById(messageId || message?._id);
+    };
+    const onForMeDeleted = ({ messageId }) => {
+      removeById(messageId);
+    };
+    socket.on("message-deleted", onGlobalDeleted);
+    socket.on("message:deleted:for-me", onForMeDeleted);
+    return () => {
+      socket.off("message-deleted", onGlobalDeleted);
+      socket.off("message:deleted:for-me", onForMeDeleted);
+    };
+  }, []);
 
   const handleOpenResult = (msg) => {
     if (msg.group?._id) {

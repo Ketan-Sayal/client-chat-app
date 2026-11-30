@@ -5,11 +5,13 @@ import { useForm } from "react-hook-form";
 import { useAuthContext } from "../../../context/AuthContext";
 import Cookies from "js-cookie";
 import { apiClient } from "../../../utils/api";
+import OtpVerificationStep from "./OtpVerificationStep";
 
 const SignInForm = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [otpChallenge, setOtpChallenge] = useState(null);
   const { setUser } = useAuthContext();
   const navigate = useNavigate();
   const {
@@ -17,6 +19,16 @@ const SignInForm = () => {
     handleSubmit,
     formState: { errors },
   } = useForm();
+
+  const completeAuthenticatedSignIn = (authData) => {
+    if (!authData?.token || !authData?.user) {
+      setError("Authentication session could not be established.");
+      return;
+    }
+    Cookies.set("chat-app-token", authData.token, { expires: 2 });
+    setUser(authData.user);
+    navigate("/");
+  };
 
   const signIn = async (data) => {
     setLoading(true);
@@ -30,15 +42,41 @@ const SignInForm = () => {
         )
       ).data?.data;
 
-      Cookies.set("chat-app-token", signInData?.token, { expires: 2 });
-      setUser(signInData?.user);
-      navigate("/");
+      if (signInData?.otpRequired && signInData?.challengeToken) {
+        Cookies.remove("chat-app-token");
+        setOtpChallenge({
+          challengeToken: signInData.challengeToken,
+          maskedEmail: signInData.maskedEmail,
+          expiresAt: signInData.expiresAt,
+          cooldownSeconds: signInData.cooldownSeconds,
+        });
+        return;
+      }
+
+      if (signInData?.token && signInData?.user) {
+        completeAuthenticatedSignIn(signInData);
+      } else {
+        setError("Verification challenge could not be started.");
+      }
     } catch (err) {
       setError(err?.response?.data?.message || "Failed to sign in");
     } finally {
       setLoading(false);
     }
   };
+
+  if (otpChallenge) {
+    return (
+      <OtpVerificationStep
+        initialChallenge={otpChallenge}
+        onVerified={completeAuthenticatedSignIn}
+        onCancel={() => {
+          setOtpChallenge(null);
+          setError("");
+        }}
+      />
+    );
+  }
 
   return (
     <div className="surface-card rounded-2xl p-6 sm:p-8 w-full">
@@ -142,11 +180,11 @@ const SignInForm = () => {
             {loading ? (
               <>
                 <span className="w-4 h-4 rounded-full border-2 border-current/30 border-t-current animate-spin" />
-                <span>Signing in...</span>
+                <span>Sending code...</span>
               </>
             ) : (
               <>
-                <span>Sign In</span>
+                <span>Continue</span>
                 <ArrowRight className="w-4 h-4" strokeWidth={2} />
               </>
             )}

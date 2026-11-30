@@ -26,8 +26,13 @@ import ProfileSettingsModal from "./ProfileSettingsModal";
 import SearchMessagesModal from "./SearchMessagesModal";
 import UserProfileModal from "./UserProfileModal";
 import SafeAvatar from "./SafeAvatar";
+import PaginationControls from "./PaginationControls";
 import { apiClient, formatTimeAgoOrClock } from "../../utils/api";
 import { socket } from "../../server";
+
+const CONTACTS_PAGE_SIZE = 12;
+const DISCOVER_PAGE_SIZE = 15;
+const REQUESTS_PAGE_SIZE = 10;
 
 const SideBar = ({ onlineUsers, user }) => {
   const {
@@ -54,13 +59,45 @@ const SideBar = ({ onlineUsers, user }) => {
 
   const [search, setSearch] = useState("");
   const [activeSection, setActiveSection] = useState("chats"); // chats | connections | discover | requests
-  const [discoverQuery, setDiscoverQuery] = useState("");
-  const [discoverResults, setDiscoverResults] = useState([]);
-  const [discoverLoading, setDiscoverLoading] = useState(false);
-  const [discoverError, setDiscoverError] = useState("");
   const [actionError, setActionError] = useState("");
   const [busyIds, setBusyIds] = useState(() => new Set());
   const busyRef = useRef(new Set());
+
+  // Paginated Connections / Online Users state (Chats & Peers tabs)
+  const [connPage, setConnPage] = useState(1);
+  const [connOnlineOnly, setConnOnlineOnly] = useState(false);
+  const [connList, setConnList] = useState([]);
+  const [connPagination, setConnPagination] = useState(null);
+  const [connCounts, setConnCounts] = useState({ connections: 0, online: 0 });
+  const [connLoading, setConnLoading] = useState(false);
+  const [connError, setConnError] = useState("");
+  const connAbortRef = useRef(null);
+  const connCacheRef = useRef(new Map());
+
+  // Infinite Scroll Discover Users state
+  const [discoverQuery, setDiscoverQuery] = useState("");
+  const [discoverResults, setDiscoverResults] = useState([]);
+  const [discoverPagination, setDiscoverPagination] = useState(null);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverLoadingMore, setDiscoverLoadingMore] = useState(false);
+  const [discoverError, setDiscoverError] = useState("");
+  const discoverAbortRef = useRef(null);
+  const discoverSentinelRef = useRef(null);
+
+  // Paginated Incoming & Sent Requests state
+  const [incomingPage, setIncomingPage] = useState(1);
+  const [incomingList, setIncomingList] = useState([]);
+  const [incomingPagination, setIncomingPagination] = useState(null);
+  const [incomingLoading, setIncomingLoading] = useState(false);
+  const [incomingError, setIncomingError] = useState("");
+  const incomingAbortRef = useRef(null);
+
+  const [outgoingPage, setOutgoingPage] = useState(1);
+  const [outgoingList, setOutgoingList] = useState([]);
+  const [outgoingPagination, setOutgoingPagination] = useState(null);
+  const [outgoingLoading, setOutgoingLoading] = useState(false);
+  const [outgoingError, setOutgoingError] = useState("");
+  const outgoingAbortRef = useRef(null);
 
   const [showCreateGroup, setShowCreateGroup] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -74,53 +111,310 @@ const SideBar = ({ onlineUsers, user }) => {
     setBusyIds(new Set(busyRef.current));
   };
 
-  const fetchDiscover = useCallback(async (q = "", silent = false) => {
-    if (!silent) setDiscoverLoading(true);
-    setDiscoverError("");
-    try {
-      const res = await apiClient.get("/api/v1/connections/discover", {
-        params: q.trim() ? { q: q.trim() } : {},
-      });
-      setDiscoverResults(res?.data?.data?.users || []);
-    } catch (err) {
-      setDiscoverError(err?.response?.data?.message || "Failed to load people.");
-    } finally {
-      if (!silent) setDiscoverLoading(false);
-    }
-  }, []);
+  // Invalidate page cache when live connection state changes
+  useEffect(() => {
+    connCacheRef.current.clear();
+  }, [connections, onlineUsers, unreadCounts]);
 
-  // Fetch when switching to Discover or typing query; silent background sync on connection changes
+  // Reset connections page to 1 when search or onlineOnly filter changes
+  useEffect(() => {
+    setConnPage(1);
+  }, [search, connOnlineOnly]);
+
+  // Fetch server-paginated connections (with cache + request cancellation + debouncing)
+  const fetchPaginatedConnections = useCallback(
+    async ({ page = 1, q = "", onlineOnly = false, bypassCache = false } = {}) => {
+      const cacheKey = `${page}|${q}|${onlineOnly ? 1 : 0}`;
+      if (!bypassCache && connCacheRef.current.has(cacheKey)) {
+        const cached = connCacheRef.current.get(cacheKey);
+        setConnList(cached.items);
+        setConnPagination(cached.pagination);
+        setConnCounts(cached.counts);
+        setConnError("");
+        return;
+      }
+
+      connAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      connAbortRef.current = ctrl;
+      setConnLoading(true);
+      setConnError("");
+
+      try {
+        const res = await apiClient.get("/api/v1/connections", {
+          params: {
+            section: "connections",
+            page,
+            limit: CONTACTS_PAGE_SIZE,
+            ...(q.trim() ? { search: q.trim() } : {}),
+            ...(onlineOnly ? { onlineOnly: "true" } : {}),
+          },
+          signal: ctrl.signal,
+        });
+        const data = res?.data?.data || {};
+        const items = data.connections || data.items || [];
+        const pagination = data.pagination || null;
+        const counts = data.counts || {
+          connections: pagination?.totalItems || items.length,
+          online: items.filter((c) => c.user?.isOnline).length,
+        };
+        connCacheRef.current.set(cacheKey, { items, pagination, counts });
+        setConnList(items);
+        setConnPagination(pagination);
+        setConnCounts(counts);
+      } catch (err) {
+        if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+          setConnError(err?.response?.data?.message || "Failed to load connections.");
+        }
+      } finally {
+        setConnLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (activeSection !== "chats" && activeSection !== "connections") return;
+    if (!user?._id) return;
+    const timer = setTimeout(() => {
+      fetchPaginatedConnections({
+        page: connPage,
+        q: search,
+        onlineOnly: connOnlineOnly,
+      });
+    }, search.trim() ? 220 : 0);
+
+    return () => {
+      clearTimeout(timer);
+      connAbortRef.current?.abort();
+    };
+  }, [
+    activeSection,
+    connPage,
+    connOnlineOnly,
+    search,
+    connections.length,
+    user?._id,
+    fetchPaginatedConnections,
+  ]);
+
+  // Fetch Discover Users (page 1 or load-more infinite scroll)
+  const fetchDiscoverPage = useCallback(
+    async ({ page = 1, cursor = null, q = "", append = false, silent = false } = {}) => {
+      if (!append) {
+        discoverAbortRef.current?.abort();
+      }
+      const ctrl = new AbortController();
+      discoverAbortRef.current = ctrl;
+
+      if (!silent) {
+        if (append) setDiscoverLoadingMore(true);
+        else setDiscoverLoading(true);
+      }
+      setDiscoverError("");
+
+      try {
+        const res = await apiClient.get("/api/v1/connections/discover", {
+          params: {
+            page,
+            limit: DISCOVER_PAGE_SIZE,
+            ...(q.trim() ? { search: q.trim() } : {}),
+            ...(append && cursor ? { cursor } : {}),
+          },
+          signal: ctrl.signal,
+        });
+        const data = res?.data?.data || {};
+        const incoming = data.users || [];
+        const pagination = data.pagination || null;
+
+        setDiscoverResults((prev) => {
+          if (!append) return incoming;
+          const seen = new Set(prev.map((u) => u._id?.toString()));
+          const deduped = incoming.filter((u) => !seen.has(u._id?.toString()));
+          return [...prev, ...deduped];
+        });
+        setDiscoverPagination(pagination);
+      } catch (err) {
+        if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+          setDiscoverError(err?.response?.data?.message || "Failed to load people.");
+        }
+      } finally {
+        if (!silent) {
+          setDiscoverLoading(false);
+          setDiscoverLoadingMore(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Trigger Discover reset & search on query change or tab activation
   useEffect(() => {
     if (activeSection !== "discover") return;
     const timer = setTimeout(() => {
-      fetchDiscover(discoverQuery, false);
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [activeSection, discoverQuery, fetchDiscover]);
+      fetchDiscoverPage({ page: 1, q: discoverQuery, append: false, silent: false });
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      discoverAbortRef.current?.abort();
+    };
+  }, [activeSection, discoverQuery, fetchDiscoverPage]);
 
+  // Sync connection statuses in Discover silently without losing scroll position
+  useEffect(() => {
+    if (activeSection !== "discover" || discoverResults.length === 0) return;
+    const statusByUserId = new Map();
+    connections.forEach((c) => {
+      if (c.user?._id) {
+        statusByUserId.set(c.user._id.toString(), {
+          connectionStatus: "connected",
+          connectionId: c.connectionId,
+        });
+      }
+    });
+    incomingRequests.forEach((r) => {
+      if (r.user?._id) {
+        statusByUserId.set(r.user._id.toString(), {
+          connectionStatus: "pending_received",
+          connectionId: r.connectionId,
+        });
+      }
+    });
+    outgoingRequests.forEach((r) => {
+      if (r.user?._id) {
+        statusByUserId.set(r.user._id.toString(), {
+          connectionStatus: "pending_sent",
+          connectionId: r.connectionId,
+        });
+      }
+    });
+    setDiscoverResults((prev) =>
+      prev.map((p) => {
+        const nextRel = statusByUserId.get(p._id?.toString()) || {
+          connectionStatus: "none",
+          connectionId: null,
+        };
+        if (
+          p.connectionStatus === nextRel.connectionStatus &&
+          p.connectionId === nextRel.connectionId
+        ) {
+          return p;
+        }
+        return { ...p, ...nextRel };
+      })
+    );
+  }, [activeSection, connections, incomingRequests, outgoingRequests, discoverResults.length]);
+
+  // Infinite scroll IntersectionObserver for Discover
   useEffect(() => {
     if (activeSection !== "discover") return;
-    fetchDiscover(discoverQuery, true);
-  }, [activeSection, connections, incomingRequests, outgoingRequests, discoverQuery, fetchDiscover]);
+    const el = discoverSentinelRef.current;
+    if (!el || !discoverPagination?.hasNextPage || discoverLoading || discoverLoadingMore) return;
 
-  // Merge accepted mutual connections with persistent unreadCounts & live online state
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && discoverPagination?.hasNextPage && !discoverLoadingMore) {
+          fetchDiscoverPage({
+            page: (discoverPagination.currentPage || 1) + 1,
+            cursor: discoverPagination.nextCursor || null,
+            q: discoverQuery,
+            append: true,
+          });
+        }
+      },
+      { threshold: 0.2 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [
+    activeSection,
+    discoverPagination,
+    discoverLoading,
+    discoverLoadingMore,
+    discoverQuery,
+    fetchDiscoverPage,
+  ]);
+
+  // Fetch paginated Incoming & Outgoing requests when Requests tab is open
+  const fetchIncomingRequestsPage = useCallback(async (pageNum = 1) => {
+    incomingAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    incomingAbortRef.current = ctrl;
+    setIncomingLoading(true);
+    setIncomingError("");
+    try {
+      const res = await apiClient.get("/api/v1/connections", {
+        params: { section: "incoming", page: pageNum, limit: REQUESTS_PAGE_SIZE },
+        signal: ctrl.signal,
+      });
+      const data = res?.data?.data || {};
+      setIncomingList(data.incomingRequests || data.items || []);
+      setIncomingPagination(data.pagination || null);
+    } catch (err) {
+      if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+        setIncomingError(err?.response?.data?.message || "Failed to load incoming requests.");
+      }
+    } finally {
+      setIncomingLoading(false);
+    }
+  }, []);
+
+  const fetchOutgoingRequestsPage = useCallback(async (pageNum = 1) => {
+    outgoingAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    outgoingAbortRef.current = ctrl;
+    setOutgoingLoading(true);
+    setOutgoingError("");
+    try {
+      const res = await apiClient.get("/api/v1/connections", {
+        params: { section: "outgoing", page: pageNum, limit: REQUESTS_PAGE_SIZE },
+        signal: ctrl.signal,
+      });
+      const data = res?.data?.data || {};
+      setOutgoingList(data.outgoingRequests || data.items || []);
+      setOutgoingPagination(data.pagination || null);
+    } catch (err) {
+      if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+        setOutgoingError(err?.response?.data?.message || "Failed to load sent requests.");
+      }
+    } finally {
+      setOutgoingLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== "requests") return;
+    fetchIncomingRequestsPage(incomingPage);
+    return () => incomingAbortRef.current?.abort();
+  }, [activeSection, incomingPage, incomingRequests.length, fetchIncomingRequestsPage]);
+
+  useEffect(() => {
+    if (activeSection !== "requests") return;
+    fetchOutgoingRequestsPage(outgoingPage);
+    return () => outgoingAbortRef.current?.abort();
+  }, [activeSection, outgoingPage, outgoingRequests.length, fetchOutgoingRequestsPage]);
+
+  // Overlay live Socket.IO online status & unread counts on current page items
   const connectedContacts = useMemo(() => {
-    const socketStateById = new Map();
+    const onlineSet = new Set(
+      (onlineUsers || []).map((u) => u?.mongodbId?.toString()).filter(Boolean)
+    );
+    const sockUnreadMap = new Map();
     (onlineUsers || [])
       .filter((u) => u && u.mongodbId)
       .forEach((u) => {
-        socketStateById.set(u.mongodbId.toString(), {
-          unreadMessages: u.unreadMessages || 0,
-        });
+        sockUnreadMap.set(u.mongodbId.toString(), u.unreadMessages || 0);
       });
 
-    let list = (connections || [])
+    const sourceList = connList.length > 0 || connPagination ? connList : connections;
+
+    let list = (sourceList || [])
       .filter((c) => c?.user?._id)
       .map((c) => {
         const u = c.user;
         const uid = u._id.toString();
-        const sockInfo = socketStateById.get(uid);
-        const unread = unreadCounts?.[uid] ?? sockInfo?.unreadMessages ?? 0;
+        const isLiveOnline = onlineSet.size > 0 ? onlineSet.has(uid) : Boolean(u.isOnline);
+        const unread = unreadCounts?.[uid] ?? sockUnreadMap.get(uid) ?? u.unreadCount ?? 0;
         return {
           _id: u._id,
           username: u.username,
@@ -130,20 +424,14 @@ const SideBar = ({ onlineUsers, user }) => {
           pic: u.pic || "",
           bio: u.bio || "",
           lastSeen: u.lastSeen,
-          isOnline: Boolean(u.isOnline),
+          isOnline: isLiveOnline || Boolean(u.isOnline),
           connectionId: c.connectionId,
           unreadMessages: unread,
         };
       });
 
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      list = list.filter(
-        (c) =>
-          c.username?.toLowerCase().includes(q) ||
-          c.name?.toLowerCase().includes(q) ||
-          c.email?.toLowerCase().includes(q)
-      );
+    if (connOnlineOnly) {
+      list = list.filter((c) => c.isOnline);
     }
 
     return list.sort((a, b) => {
@@ -155,7 +443,7 @@ const SideBar = ({ onlineUsers, user }) => {
       }
       return (a.name || a.username || "").localeCompare(b.name || b.username || "");
     });
-  }, [connections, onlineUsers, unreadCounts, search]);
+  }, [connList, connPagination, connections, onlineUsers, unreadCounts, connOnlineOnly]);
 
   const filteredGroups = useMemo(() => {
     if (!search.trim()) return groups || [];
@@ -167,7 +455,7 @@ const SideBar = ({ onlineUsers, user }) => {
     );
   }, [groups, search]);
 
-  // Connection actions with strict busy guard, API-truth updates & clear user feedback
+  // Connection actions with busy guard, API-truth updates & cache invalidation
   const handleSendConnect = async (person) => {
     const targetUserId = person?._id?.toString();
     if (!targetUserId || busyRef.current.has(targetUserId)) return;
@@ -190,6 +478,7 @@ const SideBar = ({ onlineUsers, user }) => {
         )
       );
       await refreshConnections();
+      connCacheRef.current.clear();
       if (nextStatus === "connected") {
         refreshStories();
         showToast(`You are now connected with ${person.username}`);
@@ -216,7 +505,11 @@ const SideBar = ({ onlineUsers, user }) => {
           u.connectionId === connectionId ? { ...u, connectionStatus: "connected" } : u
         )
       );
+      connCacheRef.current.clear();
       await Promise.all([refreshConnections(), refreshStories()]);
+      if (activeSection === "requests") {
+        fetchIncomingRequestsPage(incomingPage);
+      }
       showToast(`Connected${username ? ` with ${username}` : ""}`);
     } catch (err) {
       const msg = err?.response?.data?.message || "Could not accept connection request.";
@@ -241,6 +534,9 @@ const SideBar = ({ onlineUsers, user }) => {
         )
       );
       await refreshConnections();
+      if (activeSection === "requests") {
+        fetchIncomingRequestsPage(incomingPage);
+      }
       showToast("Connection request declined");
     } catch (err) {
       const msg = err?.response?.data?.message || "Could not reject connection request.";
@@ -265,6 +561,9 @@ const SideBar = ({ onlineUsers, user }) => {
         )
       );
       await refreshConnections();
+      if (activeSection === "requests") {
+        fetchOutgoingRequestsPage(outgoingPage);
+      }
       showToast("Connection request cancelled");
     } catch (err) {
       const msg = err?.response?.data?.message || "Could not cancel request.";
@@ -282,7 +581,14 @@ const SideBar = ({ onlineUsers, user }) => {
     setKeyBusy(cid, true);
     try {
       await apiClient.delete(`/api/v1/connections/${cid}`);
+      connCacheRef.current.clear();
       await Promise.all([refreshConnections(), refreshStories()]);
+      await fetchPaginatedConnections({
+        page: connPage,
+        q: search,
+        onlineOnly: connOnlineOnly,
+        bypassCache: true,
+      });
       showToast(`Removed ${contact.username} from connections`);
     } catch (err) {
       const msg = err?.response?.data?.message || "Could not remove connection.";
@@ -300,9 +606,14 @@ const SideBar = ({ onlineUsers, user }) => {
     setCalling(true);
   };
 
-  const pendingCount = incomingRequests?.length || 0;
+  const pendingCount = incomingPagination?.totalItems ?? incomingRequests?.length ?? 0;
   const unreadNotifCount = (notifications || []).filter((n) => !n.read).length;
   const totalBellCount = pendingCount + unreadNotifCount;
+  const liveOnlineCount = Math.max(
+    connCounts?.online || 0,
+    (onlineUsers || []).length
+  );
+  const totalConnectedCount = connPagination?.totalItems ?? connCounts?.connections ?? connections.length;
 
   return (
     <aside className="flex flex-col h-full w-full overflow-hidden relative bg-[var(--bg-sidebar)]">
@@ -575,6 +886,35 @@ const SideBar = ({ onlineUsers, user }) => {
           </div>
         )}
 
+        {/* Filter toggle for All vs Online Users in Chats & Peers */}
+        {(activeSection === "chats" || activeSection === "connections") && (
+          <div className="flex items-center gap-1.5 px-0.5">
+            <button
+              type="button"
+              onClick={() => setConnOnlineOnly(false)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
+                !connOnlineOnly
+                  ? "bg-[var(--color-accent-soft)] text-[var(--color-primary)] border border-[var(--color-primary)]/35"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              All ({totalConnectedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setConnOnlineOnly(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
+                connOnlineOnly
+                  ? "bg-[var(--color-success-soft)] text-[var(--color-success)] border border-[var(--color-success)]/35"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--color-success)]" />
+              <span>Online ({liveOnlineCount})</span>
+            </button>
+          </div>
+        )}
+
         {actionError && (
           <div
             role="alert"
@@ -645,8 +985,12 @@ const SideBar = ({ onlineUsers, user }) => {
                         {group.name}
                       </h4>
                       <p className="text-xs text-[var(--text-secondary)] truncate mt-0.5">
-                        {group.lastMessage?.message
+                        {group.lastMessage?.deletedForEveryone || group.lastMessage?.isDeleted
+                          ? "This message was deleted"
+                          : group.lastMessage?.message
                           ? `${group.lastMessage.user?.username || "Member"}: ${group.lastMessage.message}`
+                          : group.lastMessage?.attachment?.fileName
+                          ? `${group.lastMessage.user?.username || "Member"}: ${group.lastMessage.attachment.fileName}`
                           : `${group.members?.length || 0} members`}
                       </p>
                     </div>
@@ -660,28 +1004,46 @@ const SideBar = ({ onlineUsers, user }) => {
               })}
             </div>
 
-            {/* Direct Messages */}
+            {/* Direct Messages (Paginated) */}
             <div className="space-y-1">
               <div className="flex items-center justify-between px-2 py-1">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Direct Messages ({connectedContacts.length})
+                  Direct Messages ({totalConnectedCount})
                 </span>
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-success)]">
-                  {connectedContacts.filter((c) => c.isOnline).length} online
+                  {liveOnlineCount} online
                 </span>
               </div>
 
-              {connectedContacts.length > 0 ? (
-                connectedContacts.map((contact) => (
-                  <UserCard
-                    key={contact._id}
-                    user={contact}
-                    isOnline={contact.isOnline}
-                    lastSeen={contact.lastSeen}
-                    onVideoCall={handleQuickVideoCall}
-                    onOpenProfile={(uid) => setInspectProfileUserId(uid)}
+              {connError && (
+                <div className="px-3 py-2 rounded-lg bg-[var(--color-danger-soft)] text-[var(--color-danger)] text-xs">
+                  {connError}
+                </div>
+              )}
+
+              {connLoading && connectedContacts.length === 0 ? (
+                <div className="space-y-2 px-1">
+                  <div className="h-14 rounded-xl skeleton-shimmer" />
+                  <div className="h-14 rounded-xl skeleton-shimmer" />
+                </div>
+              ) : connectedContacts.length > 0 ? (
+                <>
+                  {connectedContacts.map((contact) => (
+                    <UserCard
+                      key={contact._id}
+                      user={contact}
+                      isOnline={contact.isOnline}
+                      lastSeen={contact.lastSeen}
+                      onVideoCall={handleQuickVideoCall}
+                      onOpenProfile={(uid) => setInspectProfileUserId(uid)}
+                    />
+                  ))}
+                  <PaginationControls
+                    pagination={connPagination}
+                    loading={connLoading}
+                    onPageChange={setConnPage}
                   />
-                ))
+                </>
               ) : (
                 <div className="w-full py-10 flex-center flex-col gap-3 px-6 text-center">
                   <div className="w-10 h-10 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-primary)] flex-center">
@@ -689,20 +1051,28 @@ const SideBar = ({ onlineUsers, user }) => {
                   </div>
                   <div className="space-y-1">
                     <p className="text-xs font-semibold text-[var(--text-primary)]">
-                      {search ? "No matching connections" : "No connections yet"}
+                      {connOnlineOnly
+                        ? "No connections online"
+                        : search
+                        ? "No matching connections"
+                        : "No connections yet"}
                     </p>
                     <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                      Discover people and connect mutually to start messaging, viewing stories, and video calling.
+                      {connOnlineOnly
+                        ? "Switch back to All to message offline connections."
+                        : "Discover people and connect mutually to start messaging, viewing stories, and video calling."}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveSection("discover")}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl btn-primary text-xs font-medium cursor-pointer"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>Discover Users</span>
-                  </button>
+                  {!connOnlineOnly && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection("discover")}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl btn-primary text-xs font-medium cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>Discover Users</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -713,42 +1083,68 @@ const SideBar = ({ onlineUsers, user }) => {
           <div className="space-y-2">
             <div className="flex items-center justify-between px-2 py-1">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                My Connections ({connectedContacts.length})
+                {connOnlineOnly
+                  ? `Online Peers (${liveOnlineCount})`
+                  : `My Connections (${totalConnectedCount})`}
               </span>
               <span className="text-[11px] font-medium tabular-nums text-[var(--color-success)]">
-                {connectedContacts.filter((c) => c.isOnline).length} online
+                {liveOnlineCount} online
               </span>
             </div>
 
-            {connectedContacts.length > 0 ? (
-              connectedContacts.map((contact) => (
-                <UserCard
-                  key={contact._id}
-                  user={contact}
-                  isOnline={contact.isOnline}
-                  lastSeen={contact.lastSeen}
-                  showExplicitActions
-                  onVideoCall={handleQuickVideoCall}
-                  onOpenProfile={(uid) => setInspectProfileUserId(uid)}
-                  onRemoveConnection={handleRemoveConnection}
+            {connError && (
+              <div className="px-3 py-2 rounded-lg bg-[var(--color-danger-soft)] text-[var(--color-danger)] text-xs">
+                {connError}
+              </div>
+            )}
+
+            {connLoading && connectedContacts.length === 0 ? (
+              <div className="space-y-2 px-1">
+                <div className="h-14 rounded-xl skeleton-shimmer" />
+                <div className="h-14 rounded-xl skeleton-shimmer" />
+              </div>
+            ) : connectedContacts.length > 0 ? (
+              <>
+                {connectedContacts.map((contact) => (
+                  <UserCard
+                    key={contact._id}
+                    user={contact}
+                    isOnline={contact.isOnline}
+                    lastSeen={contact.lastSeen}
+                    showExplicitActions
+                    onVideoCall={handleQuickVideoCall}
+                    onOpenProfile={(uid) => setInspectProfileUserId(uid)}
+                    onRemoveConnection={handleRemoveConnection}
+                  />
+                ))}
+                <PaginationControls
+                  pagination={connPagination}
+                  loading={connLoading}
+                  onPageChange={setConnPage}
                 />
-              ))
+              </>
             ) : (
               <div className="w-full py-12 flex-center flex-col gap-3 px-6 text-center">
                 <div className="w-10 h-10 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-primary)] flex-center">
                   <UsersRound className="w-5 h-5" strokeWidth={1.8} />
                 </div>
                 <p className="text-xs font-semibold text-[var(--text-primary)]">
-                  {search ? "No matching connections" : "No accepted connections yet"}
+                  {connOnlineOnly
+                    ? "No connections currently online"
+                    : search
+                    ? "No matching connections"
+                    : "No accepted connections yet"}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setActiveSection("discover")}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl btn-primary text-xs font-medium cursor-pointer"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>Find People</span>
-                </button>
+                {!connOnlineOnly && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection("discover")}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl btn-primary text-xs font-medium cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Find People</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -760,6 +1156,11 @@ const SideBar = ({ onlineUsers, user }) => {
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                 Discover People
               </span>
+              {discoverPagination?.totalItems > 0 && (
+                <span className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                  {discoverResults.length} / {discoverPagination.totalItems}
+                </span>
+              )}
             </div>
 
             {discoverError && (
@@ -779,122 +1180,145 @@ const SideBar = ({ onlineUsers, user }) => {
                 <div className="h-14 rounded-xl skeleton-shimmer" />
               </div>
             ) : discoverResults.length > 0 ? (
-              discoverResults.map((person) => {
-                const status = person.connectionStatus;
-                const isBusy =
-                  busyIds.has(person._id?.toString()) ||
-                  (person.connectionId && busyIds.has(person.connectionId?.toString()));
+              <>
+                {discoverResults.map((person) => {
+                  const status = person.connectionStatus;
+                  const isBusy =
+                    busyIds.has(person._id?.toString()) ||
+                    (person.connectionId && busyIds.has(person.connectionId?.toString()));
 
-                return (
-                  <div
-                    key={person._id}
-                    className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] transition-colors"
-                  >
+                  return (
+                    <div
+                      key={person._id}
+                      className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setInspectProfileUserId(person._id)}
+                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="w-10 h-10 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
+                          <SafeAvatar
+                            src={person.pic}
+                            alt={person.username}
+                            className="w-full h-full object-cover"
+                            fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium text-[var(--text-primary)] truncate">
+                            {person.name || person.username}
+                          </p>
+                          <p className="text-[11px] text-[var(--text-secondary)] truncate">
+                            @{person.username}
+                            {person.bio ? ` · ${person.bio}` : ""}
+                          </p>
+                        </div>
+                      </button>
+
+                      {status === "none" && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSendConnect(person);
+                          }}
+                          title={`Send connection request to ${person.username}`}
+                          aria-label={`Connect with ${person.username}`}
+                          className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-primary text-xs font-medium cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          {isBusy ? (
+                            <span className="w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+                          ) : (
+                            <UserPlus className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isBusy ? "Sending" : "Connect"}</span>
+                        </button>
+                      )}
+
+                      {status === "pending_sent" && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCancelRequest(person.connectionId);
+                          }}
+                          title="Request sent — click to cancel"
+                          aria-label={`Cancel connection request to ${person.username}`}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg btn-secondary hover:border-[var(--color-danger)] hover:text-[var(--color-danger)] text-[var(--color-warning)] text-xs font-medium cursor-pointer disabled:opacity-60"
+                        >
+                          {isBusy ? (
+                            <span className="w-3 h-3 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+                          ) : (
+                            <Clock className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isBusy ? "Cancelling" : "Request Sent"}</span>
+                        </button>
+                      )}
+
+                      {status === "pending_received" && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAcceptRequest(person.connectionId, person.username);
+                          }}
+                          title={`Accept request from ${person.username}`}
+                          aria-label={`Accept request from ${person.username}`}
+                          className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--color-success)] hover:opacity-90 text-[#FFFAF6] text-xs font-medium cursor-pointer disabled:opacity-60"
+                        >
+                          {isBusy ? (
+                            <span className="w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
+                          <span>Accept Request</span>
+                        </button>
+                      )}
+
+                      {status === "connected" && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setInspectProfileUserId(person._id);
+                          }}
+                          title="Connected — view profile & actions"
+                          aria-label={`Connected with ${person.username}`}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--color-success-soft)] text-[var(--color-success)] text-xs font-medium cursor-pointer"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>Connected</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Infinite Scroll Sentinel + Manual Load More Fallback */}
+                <div ref={discoverSentinelRef} className="pt-1 flex justify-center">
+                  {discoverPagination?.hasNextPage && (
                     <button
                       type="button"
-                      onClick={() => setInspectProfileUserId(person._id)}
-                      className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                      disabled={discoverLoadingMore}
+                      onClick={() =>
+                        fetchDiscoverPage({
+                          page: (discoverPagination.currentPage || 1) + 1,
+                          cursor: discoverPagination.nextCursor || null,
+                          q: discoverQuery,
+                          append: true,
+                        })
+                      }
+                      className="px-4 py-1.5 rounded-full btn-secondary text-xs font-medium cursor-pointer disabled:opacity-60"
                     >
-                      <div className="w-10 h-10 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
-                        <SafeAvatar
-                          src={person.pic}
-                          alt={person.username}
-                          className="w-full h-full object-cover"
-                          fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-[var(--text-primary)] truncate">
-                          {person.name || person.username}
-                        </p>
-                        <p className="text-[11px] text-[var(--text-secondary)] truncate">
-                          @{person.username}
-                          {person.bio ? ` · ${person.bio}` : ""}
-                        </p>
-                      </div>
+                      {discoverLoadingMore ? "Loading more..." : "Load more people"}
                     </button>
-
-                    {status === "none" && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSendConnect(person);
-                        }}
-                        title={`Send connection request to ${person.username}`}
-                        aria-label={`Connect with ${person.username}`}
-                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-primary text-xs font-medium cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        {isBusy ? (
-                          <span className="w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
-                        ) : (
-                          <UserPlus className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isBusy ? "Sending" : "Connect"}</span>
-                      </button>
-                    )}
-
-                    {status === "pending_sent" && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleCancelRequest(person.connectionId);
-                        }}
-                        title="Request sent — click to cancel"
-                        aria-label={`Cancel connection request to ${person.username}`}
-                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg btn-secondary hover:border-[var(--color-danger)] hover:text-[var(--color-danger)] text-[var(--color-warning)] text-xs font-medium cursor-pointer disabled:opacity-60"
-                      >
-                        {isBusy ? (
-                          <span className="w-3 h-3 rounded-full border-2 border-current/30 border-t-current animate-spin" />
-                        ) : (
-                          <Clock className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isBusy ? "Cancelling" : "Request Sent"}</span>
-                      </button>
-                    )}
-
-                    {status === "pending_received" && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAcceptRequest(person.connectionId, person.username);
-                        }}
-                        title={`Accept request from ${person.username}`}
-                        aria-label={`Accept request from ${person.username}`}
-                        className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--color-success)] hover:opacity-90 text-[#FFFAF6] text-xs font-medium cursor-pointer disabled:opacity-60"
-                      >
-                        {isBusy ? (
-                          <span className="w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
-                        ) : (
-                          <Check className="w-3.5 h-3.5" />
-                        )}
-                        <span>Accept Request</span>
-                      </button>
-                    )}
-
-                    {status === "connected" && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setInspectProfileUserId(person._id);
-                        }}
-                        title="Connected — view profile & actions"
-                        aria-label={`Connected with ${person.username}`}
-                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--color-success-soft)] text-[var(--color-success)] text-xs font-medium cursor-pointer"
-                      >
-                        <UserCheck className="w-3.5 h-3.5" />
-                        <span>Connected</span>
-                      </button>
-                    )}
-                  </div>
-                );
-              })
+                  )}
+                </div>
+              </>
             ) : (
               <div className="py-12 text-center space-y-2">
                 <Search className="w-6 h-6 mx-auto text-[var(--text-muted)]" strokeWidth={1.6} />
@@ -908,69 +1332,87 @@ const SideBar = ({ onlineUsers, user }) => {
 
         {activeSection === "requests" && (
           <div className="space-y-4">
-            {/* Incoming Requests */}
+            {/* Incoming Requests (Paginated) */}
             <div className="space-y-2">
               <div className="flex items-center justify-between px-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Incoming Requests ({incomingRequests.length})
+                  Incoming Requests ({incomingPagination?.totalItems ?? incomingList.length})
                 </span>
               </div>
 
-              {incomingRequests.length > 0 ? (
-                incomingRequests.map((req) => {
-                  const isBusy = busyIds.has(req.connectionId);
-                  return (
-                    <div
-                      key={req.connectionId}
-                      className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-2.5"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setInspectProfileUserId(req.user?._id)}
-                        className="flex items-center gap-3 w-full text-left cursor-pointer"
-                      >
-                        <div className="w-10 h-10 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
-                          <SafeAvatar
-                            src={req.user?.pic}
-                            alt={req.user?.username}
-                            className="w-full h-full object-cover"
-                            fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-[var(--text-primary)] truncate">
-                            {req.user?.name || req.user?.username}
-                          </p>
-                          <p className="text-[11px] text-[var(--text-secondary)] truncate">
-                            @{req.user?.username}
-                            {req.user?.bio ? ` · ${req.user.bio}` : " · Wants to connect"}
-                          </p>
-                        </div>
-                      </button>
+              {incomingError && (
+                <div className="px-3 py-2 rounded-lg bg-[var(--color-danger-soft)] text-[var(--color-danger)] text-xs">
+                  {incomingError}
+                </div>
+              )}
 
-                      <div className="grid grid-cols-2 gap-2">
+              {incomingLoading ? (
+                <div className="space-y-2">
+                  <div className="h-16 rounded-xl skeleton-shimmer" />
+                </div>
+              ) : incomingList.length > 0 ? (
+                <>
+                  {incomingList.map((req) => {
+                    const isBusy = busyIds.has(req.connectionId);
+                    return (
+                      <div
+                        key={req.connectionId}
+                        className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-2.5"
+                      >
                         <button
                           type="button"
-                          disabled={isBusy}
-                          onClick={() => handleAcceptRequest(req.connectionId, req.user?.username)}
-                          className="py-1.5 px-3 rounded-lg bg-[var(--color-success)] hover:opacity-90 text-[#FFFAF6] text-xs font-medium flex-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          onClick={() => setInspectProfileUserId(req.user?._id)}
+                          className="flex items-center gap-3 w-full text-left cursor-pointer"
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Accept</span>
+                          <div className="w-10 h-10 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
+                            <SafeAvatar
+                              src={req.user?.pic}
+                              alt={req.user?.username}
+                              className="w-full h-full object-cover"
+                              fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium text-[var(--text-primary)] truncate">
+                              {req.user?.name || req.user?.username}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-secondary)] truncate">
+                              @{req.user?.username}
+                              {req.user?.bio ? ` · ${req.user.bio}` : " · Wants to connect"}
+                            </p>
+                          </div>
                         </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleRejectRequest(req.connectionId)}
-                          className="py-1.5 px-3 rounded-lg btn-secondary hover:border-[var(--color-danger)] hover:text-[var(--color-danger)] text-xs font-medium flex-center gap-1.5 cursor-pointer disabled:opacity-60"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          <span>Reject</span>
-                        </button>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAcceptRequest(req.connectionId, req.user?.username)}
+                            className="py-1.5 px-3 rounded-lg bg-[var(--color-success)] hover:opacity-90 text-[#FFFAF6] text-xs font-medium flex-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Accept</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleRejectRequest(req.connectionId)}
+                            className="py-1.5 px-3 rounded-lg btn-secondary hover:border-[var(--color-danger)] hover:text-[var(--color-danger)] text-xs font-medium flex-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })
+                    );
+                  })}
+                  <PaginationControls
+                    compact
+                    pagination={incomingPagination}
+                    loading={incomingLoading}
+                    onPageChange={setIncomingPage}
+                  />
+                </>
               ) : (
                 <p className="text-xs text-[var(--text-secondary)] px-2 py-4 text-center">
                   No incoming connection requests.
@@ -978,56 +1420,74 @@ const SideBar = ({ onlineUsers, user }) => {
               )}
             </div>
 
-            {/* Sent Requests */}
+            {/* Sent Requests (Paginated) */}
             <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
               <div className="flex items-center justify-between px-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Sent Requests ({outgoingRequests.length})
+                  Sent Requests ({outgoingPagination?.totalItems ?? outgoingList.length})
                 </span>
               </div>
 
-              {outgoingRequests.length > 0 ? (
-                outgoingRequests.map((req) => {
-                  const isBusy = busyIds.has(req.connectionId);
-                  return (
-                    <div
-                      key={req.connectionId}
-                      className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setInspectProfileUserId(req.user?._id)}
-                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
-                      >
-                        <div className="w-9 h-9 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
-                          <SafeAvatar
-                            src={req.user?.pic}
-                            alt={req.user?.username}
-                            className="w-full h-full object-cover"
-                            fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
-                          />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-[var(--text-primary)] truncate">
-                            {req.user?.name || req.user?.username}
-                          </p>
-                          <p className="text-[10px] text-[var(--color-warning)] font-medium">
-                            @{req.user?.username} · Pending
-                          </p>
-                        </div>
-                      </button>
+              {outgoingError && (
+                <div className="px-3 py-2 rounded-lg bg-[var(--color-danger-soft)] text-[var(--color-danger)] text-xs">
+                  {outgoingError}
+                </div>
+              )}
 
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleCancelRequest(req.connectionId)}
-                        className="shrink-0 px-3 py-1.5 rounded-lg bg-[var(--color-danger-soft)] hover:opacity-90 text-[var(--color-danger)] text-xs font-medium cursor-pointer disabled:opacity-60"
+              {outgoingLoading ? (
+                <div className="space-y-2">
+                  <div className="h-12 rounded-xl skeleton-shimmer" />
+                </div>
+              ) : outgoingList.length > 0 ? (
+                <>
+                  {outgoingList.map((req) => {
+                    const isBusy = busyIds.has(req.connectionId);
+                    return (
+                      <div
+                        key={req.connectionId}
+                        className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
                       >
-                        {isBusy ? "Cancelling..." : "Cancel"}
-                      </button>
-                    </div>
-                  );
-                })
+                        <button
+                          type="button"
+                          onClick={() => setInspectProfileUserId(req.user?._id)}
+                          className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="w-9 h-9 rounded-full overflow-hidden bg-[var(--bg-secondary)] border border-[var(--border-subtle)] flex-center shrink-0">
+                            <SafeAvatar
+                              src={req.user?.pic}
+                              alt={req.user?.username}
+                              className="w-full h-full object-cover"
+                              fallback={<UserIcon className="w-4 h-4 text-[var(--text-secondary)]" />}
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[var(--text-primary)] truncate">
+                              {req.user?.name || req.user?.username}
+                            </p>
+                            <p className="text-[10px] text-[var(--color-warning)] font-medium">
+                              @{req.user?.username} · Pending
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleCancelRequest(req.connectionId)}
+                          className="shrink-0 px-3 py-1.5 rounded-lg bg-[var(--color-danger-soft)] hover:opacity-90 text-[var(--color-danger)] text-xs font-medium cursor-pointer disabled:opacity-60"
+                        >
+                          {isBusy ? "Cancelling..." : "Cancel"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <PaginationControls
+                    compact
+                    pagination={outgoingPagination}
+                    loading={outgoingLoading}
+                    onPageChange={setOutgoingPage}
+                  />
+                </>
               ) : (
                 <p className="text-xs text-[var(--text-secondary)] px-2 py-4 text-center">
                   No outgoing pending requests.

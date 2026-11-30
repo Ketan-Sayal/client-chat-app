@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   X,
   Users,
@@ -8,13 +8,15 @@ import {
   Camera,
   LogOut,
   Check,
+  Search,
   AlertCircle,
 } from "lucide-react";
 import { apiClient } from "../../utils/api";
 import { useAuthContext } from "../../context/AuthContext";
+import PaginationControls from "./PaginationControls";
 
 const GroupInfoModal = ({ group, onClose, onGroupUpdated, onLeftGroup }) => {
-  const { user, allUsers } = useAuthContext();
+  const { user } = useAuthContext();
   const [name, setName] = useState(group?.name || "");
   const [description, setDescription] = useState(group?.description || "");
   const [avatarFile, setAvatarFile] = useState(null);
@@ -23,6 +25,100 @@ const GroupInfoModal = ({ group, onClose, onGroupUpdated, onLeftGroup }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  // Paginated group members state
+  const [membersSearch, setMembersSearch] = useState("");
+  const [membersPage, setMembersPage] = useState(1);
+  const [pagedMembers, setPagedMembers] = useState([]);
+  const [membersPagination, setMembersPagination] = useState(null);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+
+  // Paginated connectable users state for "Add Members"
+  const [addSearch, setAddSearch] = useState("");
+  const [addPage, setAddPage] = useState(1);
+  const [connectableUsers, setConnectableUsers] = useState([]);
+  const [addPagination, setAddPagination] = useState(null);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
+
+  const membersAbortRef = useRef(null);
+  const addAbortRef = useRef(null);
+
+  const fetchMembersPage = useCallback(async () => {
+    if (!group?._id) return;
+    membersAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    membersAbortRef.current = ctrl;
+    setLoadingMembers(true);
+    try {
+      const res = await apiClient.get(`/api/v1/groups/${group._id}/members`, {
+        params: {
+          page: membersPage,
+          limit: 10,
+          ...(membersSearch.trim() ? { search: membersSearch.trim() } : {}),
+        },
+        signal: ctrl.signal,
+      });
+      const data = res?.data?.data || {};
+      setPagedMembers(data.members || []);
+      setMembersPagination(data.pagination || null);
+    } catch (err) {
+      if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+        setError(err?.response?.data?.message || "Failed to load group members.");
+      }
+    } finally {
+      setLoadingMembers(false);
+    }
+  }, [group?._id, membersPage, membersSearch]);
+
+  useEffect(() => {
+    setMembersPage(1);
+  }, [membersSearch, group?._id]);
+
+  useEffect(() => {
+    const timer = setTimeout(fetchMembersPage, 180);
+    return () => {
+      clearTimeout(timer);
+      membersAbortRef.current?.abort();
+    };
+  }, [fetchMembersPage, group?.members?.length, group?.admins?.length]);
+
+  useEffect(() => {
+    setAddPage(1);
+  }, [addSearch]);
+
+  useEffect(() => {
+    if (!showAddMembers) return;
+    const timer = setTimeout(async () => {
+      addAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      addAbortRef.current = ctrl;
+      setLoadingCandidates(true);
+      try {
+        const res = await apiClient.get("/api/v1/users/all", {
+          params: {
+            page: addPage,
+            limit: 10,
+            ...(addSearch.trim() ? { search: addSearch.trim() } : {}),
+          },
+          signal: ctrl.signal,
+        });
+        const data = res?.data?.data || {};
+        setConnectableUsers(data.users || []);
+        setAddPagination(data.pagination || null);
+      } catch (err) {
+        if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+          setError(err?.response?.data?.message || "Failed to load connections.");
+        }
+      } finally {
+        setLoadingCandidates(false);
+      }
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      addAbortRef.current?.abort();
+    };
+  }, [showAddMembers, addPage, addSearch]);
+
   if (!group) return null;
 
   const isAdmin = group.admins?.some(
@@ -30,7 +126,7 @@ const GroupInfoModal = ({ group, onClose, onGroupUpdated, onLeftGroup }) => {
   );
 
   const memberIdsSet = new Set(group.members?.map((m) => (m._id || m)?.toString()));
-  const nonMembers = allUsers.filter((u) => !memberIdsSet.has(u._id?.toString()));
+  const nonMembers = connectableUsers.filter((u) => !memberIdsSet.has(u._id?.toString()));
 
   const handleSaveDetails = async (e) => {
     e.preventDefault();
@@ -192,11 +288,11 @@ const GroupInfoModal = ({ group, onClose, onGroupUpdated, onLeftGroup }) => {
             )}
           </form>
 
-          {/* Members List */}
+          {/* Paginated Members List */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                Members ({group.members?.length || 0})
+                Members ({membersPagination?.totalItems ?? group.members?.length ?? 0})
               </span>
               {isAdmin && (
                 <button
@@ -211,84 +307,133 @@ const GroupInfoModal = ({ group, onClose, onGroupUpdated, onLeftGroup }) => {
             </div>
 
             {showAddMembers && isAdmin && (
-              <div className="p-2.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)] space-y-1.5 max-h-40 overflow-y-auto scrollbar">
-                {nonMembers.length > 0 ? (
-                  nonMembers.map((u) => (
-                    <div
-                      key={u._id}
-                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)]"
-                    >
-                      <span className="text-xs text-[var(--text-primary)] truncate">
-                        {u.username}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleAddMember(u._id)}
-                        className="px-2.5 py-1 rounded-lg btn-primary text-[11px] font-medium cursor-pointer"
+              <div className="p-2.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)] space-y-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input
+                    type="text"
+                    value={addSearch}
+                    onChange={(e) => setAddSearch(e.target.value)}
+                    placeholder="Search connections to add..."
+                    className="w-full input-field rounded-lg pl-8 pr-3 py-1.5 text-xs"
+                  />
+                </div>
+                <div className="max-h-36 overflow-y-auto scrollbar space-y-1">
+                  {loadingCandidates ? (
+                    <div className="h-10 rounded-lg skeleton-shimmer" />
+                  ) : nonMembers.length > 0 ? (
+                    nonMembers.map((u) => (
+                      <div
+                        key={u._id}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)]"
                       >
-                        Add
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  <p className="text-xs text-[var(--text-secondary)] text-center py-2">
-                    All connections are already in this group.
-                  </p>
-                )}
+                        <span className="text-xs text-[var(--text-primary)] truncate">
+                          {u.username}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleAddMember(u._id)}
+                          className="px-2.5 py-1 rounded-lg btn-primary text-[11px] font-medium cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-xs text-[var(--text-secondary)] text-center py-2">
+                      No additional connections found on this page.
+                    </p>
+                  )}
+                </div>
+                <PaginationControls
+                  compact
+                  pagination={addPagination}
+                  loading={loadingCandidates}
+                  onPageChange={setAddPage}
+                />
               </div>
             )}
 
-            <div className="space-y-1.5">
-              {group.members?.map((m) => {
-                const mId = (m._id || m)?.toString();
-                const memberIsAdmin = group.admins?.some((a) => (a._id || a)?.toString() === mId);
-                const isSelf = mId === user?._id?.toString();
-
-                return (
-                  <div
-                    key={mId}
-                    className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)]"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <p className="text-xs font-medium text-[var(--text-primary)] truncate">
-                          {m.username || "Member"} {isSelf && "(You)"}
-                        </p>
-                        {memberIsAdmin && (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--color-accent-soft)] text-[var(--color-primary)] text-[10px] font-semibold">
-                            <Shield className="w-2.5 h-2.5" /> Admin
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-[var(--text-secondary)] truncate">{m.email}</p>
-                    </div>
-
-                    {isAdmin && !isSelf && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleAdmin(mId)}
-                          title={memberIsAdmin ? "Remove admin" : "Make admin"}
-                          aria-label={memberIsAdmin ? "Remove admin" : "Make admin"}
-                          className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                        >
-                          <Shield className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveMember(mId)}
-                          title="Remove member"
-                          aria-label="Remove member"
-                          className="p-1.5 rounded-lg text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] cursor-pointer"
-                        >
-                          <UserMinus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={membersSearch}
+                onChange={(e) => setMembersSearch(e.target.value)}
+                placeholder="Filter group members..."
+                className="w-full input-field rounded-xl pl-8 pr-3 py-1.5 text-xs"
+              />
             </div>
+
+            <div className="space-y-1.5">
+              {loadingMembers ? (
+                <div className="space-y-1.5">
+                  <div className="h-11 rounded-xl skeleton-shimmer" />
+                  <div className="h-11 rounded-xl skeleton-shimmer" />
+                </div>
+              ) : pagedMembers.length > 0 ? (
+                pagedMembers.map((m) => {
+                  const mId = (m._id || m)?.toString();
+                  const memberIsAdmin = Boolean(m.isAdmin);
+                  const isSelf = mId === user?._id?.toString();
+
+                  return (
+                    <div
+                      key={mId}
+                      className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <p className="text-xs font-medium text-[var(--text-primary)] truncate">
+                            {m.username || "Member"} {isSelf && "(You)"}
+                          </p>
+                          {memberIsAdmin && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--color-accent-soft)] text-[var(--color-primary)] text-[10px] font-semibold">
+                              <Shield className="w-2.5 h-2.5" /> Admin
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)] truncate">{m.email}</p>
+                      </div>
+
+                      {isAdmin && !isSelf && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleAdmin(mId)}
+                            title={memberIsAdmin ? "Remove admin" : "Make admin"}
+                            aria-label={memberIsAdmin ? "Remove admin" : "Make admin"}
+                            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            <Shield className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveMember(mId)}
+                            title="Remove member"
+                            aria-label="Remove member"
+                            className="p-1.5 rounded-lg text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] cursor-pointer"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              ) : (
+                <p className="text-xs text-[var(--text-secondary)] text-center py-4">
+                  No members match your filter.
+                </p>
+              )}
+            </div>
+
+            <PaginationControls
+              compact
+              pagination={membersPagination}
+              loading={loadingMembers}
+              onPageChange={setMembersPage}
+            />
           </div>
         </div>
 

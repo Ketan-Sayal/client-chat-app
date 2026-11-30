@@ -1,31 +1,65 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X, Users, Camera, Check, Search, AlertCircle } from "lucide-react";
 import { apiClient } from "../../utils/api";
-import { useAuthContext } from "../../context/AuthContext";
+import PaginationControls from "./PaginationControls";
 
 const CreateGroupModal = ({ onClose, onCreated }) => {
-  const { allUsers } = useAuthContext();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [avatarFile, setAvatarFile] = useState(null);
   const [avatarPreview, setAvatarPreview] = useState("");
   const [selectedIds, setSelectedIds] = useState([]);
   const [memberSearch, setMemberSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [usersList, setUsersList] = useState([]);
+  const [pagination, setPagination] = useState(null);
+  const [fetchingUsers, setFetchingUsers] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const abortRef = useRef(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [memberSearch]);
+
+  useEffect(() => {
+    const timer = setTimeout(async () => {
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      setFetchingUsers(true);
+      try {
+        const res = await apiClient.get("/api/v1/users/all", {
+          params: {
+            page,
+            limit: 12,
+            ...(memberSearch.trim() ? { search: memberSearch.trim() } : {}),
+          },
+          signal: ctrl.signal,
+        });
+        const data = res?.data?.data || {};
+        setUsersList(data.users || []);
+        setPagination(data.pagination || null);
+      } catch (err) {
+        if (err?.code !== "ERR_CANCELED" && err?.name !== "CanceledError") {
+          setError(err?.response?.data?.message || "Failed to load connected contacts.");
+        }
+      } finally {
+        setFetchingUsers(false);
+      }
+    }, 200);
+
+    return () => {
+      clearTimeout(timer);
+      abortRef.current?.abort();
+    };
+  }, [page, memberSearch]);
 
   const toggleMember = (id) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   };
-
-  const filteredUsers = allUsers.filter(
-    (u) =>
-      u.username?.toLowerCase().includes(memberSearch.toLowerCase()) ||
-      u.name?.toLowerCase().includes(memberSearch.toLowerCase()) ||
-      u.email?.toLowerCase().includes(memberSearch.toLowerCase())
-  );
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -158,6 +192,11 @@ const CreateGroupModal = ({ onClose, onCreated }) => {
               <span className="text-xs font-medium text-[var(--text-secondary)]">
                 Select Members ({selectedIds.length} selected)
               </span>
+              {pagination?.totalItems > 0 && (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {pagination.totalItems} contacts
+                </span>
+              )}
             </div>
             <div className="relative">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -165,14 +204,19 @@ const CreateGroupModal = ({ onClose, onCreated }) => {
                 type="text"
                 value={memberSearch}
                 onChange={(e) => setMemberSearch(e.target.value)}
-                placeholder="Search contacts..."
+                placeholder="Search connected contacts..."
                 className="w-full input-field rounded-xl pl-9 pr-3 py-2 text-xs"
               />
             </div>
 
             <div className="max-h-48 overflow-y-auto scrollbar space-y-1 border border-[var(--border-subtle)] rounded-xl p-2 bg-[var(--bg-secondary)]">
-              {filteredUsers.length > 0 ? (
-                filteredUsers.map((u) => {
+              {fetchingUsers ? (
+                <div className="space-y-1.5 py-1">
+                  <div className="h-10 rounded-lg skeleton-shimmer" />
+                  <div className="h-10 rounded-lg skeleton-shimmer" />
+                </div>
+              ) : usersList.length > 0 ? (
+                usersList.map((u) => {
                   const selected = selectedIds.includes(u._id);
                   return (
                     <button
@@ -211,6 +255,13 @@ const CreateGroupModal = ({ onClose, onCreated }) => {
                 </p>
               )}
             </div>
+
+            <PaginationControls
+              compact
+              pagination={pagination}
+              loading={fetchingUsers}
+              onPageChange={setPage}
+            />
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2">

@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  Ban,
   Download,
   FileText,
   Image as ImageIcon,
@@ -37,12 +38,20 @@ const ChatArea = ({ user1, user2 }) => {
     selectedGroup,
     setSelectedGroup,
     refreshGroups,
+    refreshConnections,
     typingMap,
     reconnectSeq,
+    showToast,
   } = useAuthContext();
 
   const [loading, setLoading] = useState(false);
   const [allMessages, setAllMessages] = useState([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [deleteWindowMs, setDeleteWindowMs] = useState(0);
+  const [deletingMessageIds, setDeletingMessageIds] = useState({});
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState(null);
   const [sending, setSending] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [pendingFile, setPendingFile] = useState(null);
@@ -61,6 +70,9 @@ const ChatArea = ({ user1, user2 }) => {
   const [activePinIndex, setActivePinIndex] = useState(0);
 
   const bottomRef = useRef(null);
+  const scrollContainerRef = useRef(null);
+  const skipNextBottomScrollRef = useRef(false);
+  const deletingIdsRef = useRef(new Set());
   const formRef = useRef(null);
   const fileInputRef = useRef(null);
   const typingTimeoutRef = useRef(null);
@@ -86,15 +98,36 @@ const ChatArea = ({ user1, user2 }) => {
     });
   }, [isGroupChat, selectedGroup?._id, user1?._id, user1?.username, user2?._id]);
 
-  // Scroll to bottom when conversation changes or new messages arrive
+  // Scroll to bottom when conversation changes or new messages arrive (except when prepending older history)
   useEffect(() => {
+    if (skipNextBottomScrollRef.current) {
+      skipNextBottomScrollRef.current = false;
+      return;
+    }
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "start" });
   }, [activeConversationId, allMessages.length]);
+
+  const formatAndMergeDmMessages = useCallback((data) => {
+    const currUserMessages = (data?.currUserMessages || []).map((userData) => ({
+      ...userData,
+      left: false,
+    }));
+    const otherUserMessages = (data?.otherUserMessages || []).map((userData) => ({
+      ...userData,
+      left: true,
+    }));
+    return [...currUserMessages, ...otherUserMessages].sort(
+      (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+    );
+  }, []);
 
   // Load messages for 1-on-1 OR Group chat
   useEffect(() => {
     setMessages([]);
     setAllMessages([]);
+    setHasMoreMessages(false);
+    setNextCursor(null);
+    setConfirmDeleteTarget(null);
     setPendingFile(null);
     setPendingPreview("");
     setUploadError("");
@@ -107,11 +140,15 @@ const ChatArea = ({ user1, user2 }) => {
 
     if (isGroupChat) {
       apiClient
-        .get(`/api/v1/groups/${selectedGroup._id}/messages`)
+        .get(`/api/v1/groups/${selectedGroup._id}/messages`, { params: { limit: 60 } })
         .then((res) => {
           if (cancelled) return;
-          const msgs = res?.data?.data?.messages || [];
+          const payload = res?.data?.data || {};
+          const msgs = payload.messages || [];
           setAllMessages(msgs);
+          setHasMoreMessages(Boolean(payload.hasMore));
+          setNextCursor(payload.nextCursor || null);
+          setDeleteWindowMs(Number(payload.deleteForEveryoneWindowMs) || 0);
           setLoading(false);
           socket.emit("messages-seen", {
             viewerId: user1._id,
@@ -125,22 +162,14 @@ const ChatArea = ({ user1, user2 }) => {
         });
     } else if (user2?._id) {
       apiClient
-        .get(`/api/v1/messages/messages/${user2._id}`)
+        .get(`/api/v1/messages/messages/${user2._id}`, { params: { limit: 60 } })
         .then((res) => {
           if (cancelled) return;
-          const data = res?.data?.data;
-          const currUserMessages = (data?.currUserMessages || []).map((userData) => ({
-            ...userData,
-            left: false,
-          }));
-          const otherUserMessages = (data?.otherUserMessages || []).map((userData) => ({
-            ...userData,
-            left: true,
-          }));
-          const merged = [...currUserMessages, ...otherUserMessages].sort(
-            (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
-          );
-          setAllMessages(merged);
+          const payload = res?.data?.data || {};
+          setAllMessages(formatAndMergeDmMessages(payload));
+          setHasMoreMessages(Boolean(payload.hasMore));
+          setNextCursor(payload.nextCursor || null);
+          setDeleteWindowMs(Number(payload.deleteForEveryoneWindowMs) || 0);
           setLoading(false);
 
           socket.emit("messages-seen", {
@@ -158,45 +187,168 @@ const ChatArea = ({ user1, user2 }) => {
       cancelled = true;
       stopTypingEmit();
     };
-  }, [activeConversationId, isGroupChat, refreshGroups, selectedGroup?._id, setMessages, stopTypingEmit, user1?._id, user2?._id]);
+  }, [activeConversationId, formatAndMergeDmMessages, isGroupChat, refreshGroups, selectedGroup?._id, setMessages, stopTypingEmit, user1?._id, user2?._id]);
 
-  // Silent re-sync on Socket.IO reconnect so missed messages & read receipts are restored immediately
+  const loadOlderMessages = useCallback(async () => {
+    if (!nextCursor || loadingOlder || !activeConversationId) return;
+    setLoadingOlder(true);
+    const container = scrollContainerRef.current;
+    const prevScrollHeight = container?.scrollHeight || 0;
+    const prevScrollTop = container?.scrollTop || 0;
+
+    try {
+      let olderBatch = [];
+      let nextHasMore = false;
+      let updatedCursor = null;
+
+      if (isGroupChat && selectedGroup?._id) {
+        const res = await apiClient.get(`/api/v1/groups/${selectedGroup._id}/messages`, {
+          params: { limit: 60, before: nextCursor },
+        });
+        const payload = res?.data?.data || {};
+        olderBatch = payload.messages || [];
+        nextHasMore = Boolean(payload.hasMore);
+        updatedCursor = payload.nextCursor || null;
+      } else if (user2?._id) {
+        const res = await apiClient.get(`/api/v1/messages/messages/${user2._id}`, {
+          params: { limit: 60, before: nextCursor },
+        });
+        const payload = res?.data?.data || {};
+        olderBatch = formatAndMergeDmMessages(payload);
+        nextHasMore = Boolean(payload.hasMore);
+        updatedCursor = payload.nextCursor || null;
+      }
+
+      if (olderBatch.length > 0) {
+        skipNextBottomScrollRef.current = true;
+        setAllMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m._id?.toString()));
+          const filtered = olderBatch.filter((m) => !existingIds.has(m._id?.toString()));
+          return [...filtered, ...prev];
+        });
+        requestAnimationFrame(() => {
+          if (container) {
+            const newScrollHeight = container.scrollHeight;
+            container.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
+          }
+        });
+      }
+      setHasMoreMessages(nextHasMore);
+      setNextCursor(updatedCursor);
+    } catch (err) {
+      showToast(err?.response?.data?.message || "Could not load older messages.", "error");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [
+    activeConversationId,
+    formatAndMergeDmMessages,
+    isGroupChat,
+    loadingOlder,
+    nextCursor,
+    selectedGroup?._id,
+    showToast,
+    user2?._id,
+  ]);
+
+  // Silent re-sync on Socket.IO reconnect so missed messages, deletions & read receipts are restored immediately
   useEffect(() => {
     if (!reconnectSeq || !activeConversationId || !user1?._id) return;
     let cancelled = false;
 
+    const reconcileDeletions = async () => {
+      try {
+        const params = isGroupChat
+          ? { groupId: selectedGroup?._id }
+          : { user2Id: user2?._id };
+        const syncRes = await apiClient.get("/api/v1/messages/deletion-sync", { params });
+        if (cancelled) return;
+        const syncData = syncRes?.data?.data || {};
+        const deletedForMeSet = new Set((syncData.deletedForMeIds || []).map((id) => id.toString()));
+        const forEveryoneMap = new Map(
+          (syncData.deletedForEveryoneMessages || []).map((m) => [m._id?.toString(), m])
+        );
+        if (syncData.deleteForEveryoneWindowMs !== undefined) {
+          setDeleteWindowMs(Number(syncData.deleteForEveryoneWindowMs) || 0);
+        }
+
+        setAllMessages((prev) =>
+          prev
+            .filter((m) => !deletedForMeSet.has(m._id?.toString()))
+            .map((m) => {
+              const globalDeleted = forEveryoneMap.get(m._id?.toString());
+              return globalDeleted ? { ...globalDeleted, left: m.left } : m;
+            })
+        );
+      } catch {
+        // ignore silent sync error
+      }
+    };
+
     if (isGroupChat && selectedGroup?._id) {
       apiClient
-        .get(`/api/v1/groups/${selectedGroup._id}/messages`)
+        .get(`/api/v1/groups/${selectedGroup._id}/messages`, { params: { limit: 60 } })
         .then((res) => {
           if (cancelled) return;
-          setAllMessages(res?.data?.data?.messages || []);
+          const payload = res?.data?.data || {};
+          const latestBatch = payload.messages || [];
+          setAllMessages((prev) => {
+            if (!prev.length) return latestBatch;
+            const latestMap = new Map(latestBatch.map((m) => [m._id?.toString(), m]));
+            const keptOlder = prev
+              .filter((m) => !latestMap.has(m._id?.toString()))
+              .filter((m) => {
+                const oldestLatest = latestBatch[0]?.createdAt
+                  ? new Date(latestBatch[0].createdAt).getTime()
+                  : Infinity;
+                return new Date(m.createdAt).getTime() < oldestLatest;
+              });
+            return [...keptOlder, ...latestBatch];
+          });
           socket.emit("messages-seen", { groupId: selectedGroup._id });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(reconcileDeletions);
     } else if (user2?._id) {
       apiClient
-        .get(`/api/v1/messages/messages/${user2._id}`)
+        .get(`/api/v1/messages/messages/${user2._id}`, { params: { limit: 60 } })
         .then((res) => {
           if (cancelled) return;
-          const data = res?.data?.data;
-          const currUserMessages = (data?.currUserMessages || []).map((u) => ({ ...u, left: false }));
-          const otherUserMessages = (data?.otherUserMessages || []).map((u) => ({ ...u, left: true }));
-          const merged = [...currUserMessages, ...otherUserMessages].sort(
-            (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
-          );
-          setAllMessages(merged);
+          const payload = res?.data?.data || {};
+          const latestBatch = formatAndMergeDmMessages(payload);
+          setAllMessages((prev) => {
+            if (!prev.length) return latestBatch;
+            const latestMap = new Map(latestBatch.map((m) => [m._id?.toString(), m]));
+            const keptOlder = prev
+              .filter((m) => !latestMap.has(m._id?.toString()))
+              .filter((m) => {
+                const oldestLatest = latestBatch[0]?.createdAt
+                  ? new Date(latestBatch[0].createdAt).getTime()
+                  : Infinity;
+                return new Date(m.createdAt).getTime() < oldestLatest;
+              });
+            return [...keptOlder, ...latestBatch];
+          });
           socket.emit("messages-seen", { senderId: user2._id });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(reconcileDeletions);
     }
 
     return () => {
       cancelled = true;
     };
-  }, [reconnectSeq, activeConversationId, isGroupChat, selectedGroup?._id, user1?._id, user2?._id]);
+  }, [
+    reconnectSeq,
+    activeConversationId,
+    formatAndMergeDmMessages,
+    isGroupChat,
+    selectedGroup?._id,
+    user1?._id,
+    user2?._id,
+  ]);
 
-  // Real-time message sync (created, updated, deleted, pinned, reacted, status)
+  // Real-time message sync (created, updated, deleted, delete-for-me, pinned, reacted, status)
   useEffect(() => {
     if (!activeConversationId || !user1?._id) return;
 
@@ -238,6 +390,18 @@ const ChatArea = ({ user1, user2 }) => {
       setAllMessages((prev) =>
         prev.map((m) => (m._id === updated._id ? { ...updated, left: m.left } : m))
       );
+      if (updated.deletedForEveryone || updated.isDeleted) {
+        setConfirmDeleteTarget((curr) =>
+          curr?._id?.toString() === updated._id?.toString() ? null : curr
+        );
+      }
+    };
+
+    const handleMessageDeletedForMe = ({ messageId }) => {
+      if (!messageId) return;
+      const targetId = messageId.toString();
+      setAllMessages((prev) => prev.filter((m) => m._id?.toString() !== targetId));
+      setConfirmDeleteTarget((curr) => (curr?._id?.toString() === targetId ? null : curr));
     };
 
     const STATUS_RANK = { sent: 1, delivered: 2, seen: 3 };
@@ -262,6 +426,7 @@ const ChatArea = ({ user1, user2 }) => {
     socket.on("message-created", handleMessageCreated);
     socket.on("message-updated", handleMessageMutated);
     socket.on("message-deleted", handleMessageMutated);
+    socket.on("message:deleted:for-me", handleMessageDeletedForMe);
     socket.on("message-pinned", handleMessageMutated);
     socket.on("message-reacted", handleMessageMutated);
     socket.on("message-status-updated", handleStatusUpdated);
@@ -270,6 +435,7 @@ const ChatArea = ({ user1, user2 }) => {
       socket.off("message-created", handleMessageCreated);
       socket.off("message-updated", handleMessageMutated);
       socket.off("message-deleted", handleMessageMutated);
+      socket.off("message:deleted:for-me", handleMessageDeletedForMe);
       socket.off("message-pinned", handleMessageMutated);
       socket.off("message-reacted", handleMessageMutated);
       socket.off("message-status-updated", handleStatusUpdated);
@@ -564,19 +730,99 @@ const ChatArea = ({ user1, user2 }) => {
     }
   };
 
-  const handleDelete = async (messageId) => {
+  const setMessageDeleting = useCallback((messageId, active) => {
+    if (!messageId) return;
+    const idStr = messageId.toString();
+    if (active) {
+      deletingIdsRef.current.add(idStr);
+    } else {
+      deletingIdsRef.current.delete(idStr);
+    }
+    setDeletingMessageIds((prev) => {
+      if (active) return { ...prev, [idStr]: true };
+      const copy = { ...prev };
+      delete copy[idStr];
+      return copy;
+    });
+  }, []);
+
+  const handleDeleteForMe = useCallback(
+    async (messageId) => {
+      if (!messageId) return;
+      const idStr = messageId.toString();
+      if (deletingIdsRef.current.has(idStr)) return;
+
+      setMessageDeleting(idStr, true);
+      setUploadError("");
+      try {
+        await apiClient.delete(`/api/v1/messages/message/${idStr}/for-me`);
+        setAllMessages((prev) => prev.filter((m) => m._id?.toString() !== idStr));
+        showToast("Message removed from your chat", "info");
+        if (isGroupChat) {
+          refreshGroups();
+        } else {
+          refreshConnections();
+        }
+      } catch (err) {
+        const msg = err?.response?.data?.message || "Could not delete message for you.";
+        setUploadError(msg);
+        showToast(msg, "error");
+      } finally {
+        setMessageDeleting(idStr, false);
+      }
+    },
+    [isGroupChat, refreshConnections, refreshGroups, setMessageDeleting, showToast]
+  );
+
+  const requestDeleteForEveryone = useCallback((messageData) => {
+    if (!messageData?._id) return;
+    if (deletingIdsRef.current.has(messageData._id.toString())) return;
+    setConfirmDeleteTarget(messageData);
+  }, []);
+
+  const confirmDeleteForEveryone = useCallback(async () => {
+    const target = confirmDeleteTarget;
+    const idStr = target?._id?.toString();
+    if (!idStr || deletingIdsRef.current.has(idStr)) return;
+
+    setMessageDeleting(idStr, true);
+    setUploadError("");
     try {
-      const res = await apiClient.delete(`/api/v1/messages/message/${messageId}`);
+      const res = await apiClient.delete(`/api/v1/messages/message/${idStr}/for-everyone`);
       const updated = res?.data?.data?.message;
       if (updated) {
         setAllMessages((prev) =>
-          prev.map((m) => (m._id === updated._id ? { ...updated, left: m.left } : m))
+          prev.map((m) => (m._id?.toString() === updated._id?.toString() ? { ...updated, left: m.left } : m))
         );
       }
+      setConfirmDeleteTarget(null);
+      showToast("Message deleted for everyone", "info");
+      if (isGroupChat) {
+        refreshGroups();
+      } else {
+        refreshConnections();
+      }
     } catch (err) {
-      setUploadError(err?.response?.data?.message || "Could not delete message.");
+      const msg = err?.response?.data?.message || "Could not delete message for everyone.";
+      setUploadError(msg);
+      showToast(msg, "error");
+    } finally {
+      setMessageDeleting(idStr, false);
     }
-  };
+  }, [confirmDeleteTarget, isGroupChat, refreshConnections, refreshGroups, setMessageDeleting, showToast]);
+
+  const handleDelete = useCallback(
+    (messageId, mode = "everyone") => {
+      if (mode === "me") {
+        return handleDeleteForMe(messageId);
+      }
+      const target = allMessages.find((m) => m._id?.toString() === messageId?.toString());
+      if (target) {
+        requestDeleteForEveryone(target);
+      }
+    },
+    [allMessages, handleDeleteForMe, requestDeleteForEveryone]
+  );
 
   const pinnedMessages = useMemo(
     () => allMessages.filter((m) => m.isPinned && !m.isDeleted),
@@ -802,7 +1048,30 @@ const ChatArea = ({ user1, user2 }) => {
       )}
 
       {/* Messages Feed */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scrollbar px-3 sm:px-6 py-5 flex flex-col gap-3">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scrollbar px-3 sm:px-6 py-5 flex flex-col gap-3"
+      >
+        {hasMoreMessages && (
+          <div className="flex justify-center pb-1">
+            <button
+              type="button"
+              onClick={loadOlderMessages}
+              disabled={loadingOlder}
+              className="px-3.5 py-1.5 rounded-full btn-secondary text-xs font-medium cursor-pointer disabled:opacity-60 inline-flex items-center gap-2"
+            >
+              {loadingOlder ? (
+                <>
+                  <span className="w-3 h-3 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+                  <span>Loading older messages...</span>
+                </>
+              ) : (
+                <span>Load older messages</span>
+              )}
+            </button>
+          </div>
+        )}
+
         {allMessages.length === 0 && (
           <div className="m-auto text-center max-w-xs space-y-2 py-10 animate-fade-in-up">
             <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-primary)] flex-center">
@@ -822,10 +1091,11 @@ const ChatArea = ({ user1, user2 }) => {
             ? messageData.user._id.toString()
             : messageData?.user?.toString();
           const isOwn = senderId === user1?._id?.toString();
+          const msgIdStr = messageData?._id?.toString();
 
           return (
             <MessageBubble
-              key={messageData?._id || `msg-${idx}`}
+              key={msgIdStr || `msg-${idx}`}
               messageData={messageData}
               isOwn={isOwn}
               isGroup={isGroupChat}
@@ -834,6 +1104,10 @@ const ChatArea = ({ user1, user2 }) => {
               onPin={handlePin}
               onEdit={handleEdit}
               onDelete={handleDelete}
+              onDeleteForMe={handleDeleteForMe}
+              onDeleteForEveryone={requestDeleteForEveryone}
+              isDeleting={Boolean(msgIdStr && deletingMessageIds[msgIdStr])}
+              deleteWindowMs={deleteWindowMs}
               onImageClick={(url, name) => setLightboxImage({ url, name })}
             />
           );
@@ -1091,6 +1365,81 @@ const ChatArea = ({ user1, user2 }) => {
           userId={user2._id}
           onClose={() => setShowUserProfileModal(false)}
         />
+      )}
+
+      {/* Delete for Everyone Confirmation Dialog */}
+      {confirmDeleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete message for everyone"
+          onClick={() => {
+            const targetId = confirmDeleteTarget?._id?.toString();
+            if (!targetId || !deletingMessageIds[targetId]) {
+              setConfirmDeleteTarget(null);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-[var(--bg-overlay)] flex-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="surface-panel rounded-2xl w-full max-w-md p-6 space-y-4 animate-fade-in-scale"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[var(--color-danger-soft)] text-[var(--color-danger)] flex-center shrink-0">
+                <Ban className="w-5 h-5" strokeWidth={1.8} />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  Delete message for everyone?
+                </h3>
+                <p className="text-xs sm:text-sm text-[var(--text-secondary)] leading-relaxed">
+                  This message will be permanently removed for all participants in this{" "}
+                  {isGroupChat ? "group" : "conversation"} and replaced with{" "}
+                  <span className="italic text-[var(--text-primary)]">&ldquo;This message was deleted&rdquo;</span>.
+                </p>
+              </div>
+            </div>
+
+            {confirmDeleteTarget?.message && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] line-clamp-2">
+                {confirmDeleteTarget.message}
+              </div>
+            )}
+
+            {(() => {
+              const targetId = confirmDeleteTarget?._id?.toString();
+              const isBusy = Boolean(targetId && deletingMessageIds[targetId]);
+              return (
+                <div className="flex items-center justify-end gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setConfirmDeleteTarget(null)}
+                    className="px-4 py-2 rounded-xl btn-secondary text-xs sm:text-sm font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={confirmDeleteForEveryone}
+                    className="px-4 py-2 rounded-xl bg-[var(--color-danger)] hover:opacity-95 text-[#FFFAF6] text-xs sm:text-sm font-medium inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 transition-opacity"
+                  >
+                    {isBusy ? (
+                      <>
+                        <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin" />
+                        <span>Deleting...</span>
+                      </>
+                    ) : (
+                      <span>Delete for everyone</span>
+                    )}
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
       )}
     </div>
   );

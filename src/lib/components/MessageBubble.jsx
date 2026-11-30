@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCheck,
   Download,
   FileText,
+  MoreVertical,
   Pencil,
   Pin,
   SmilePlus,
@@ -25,18 +26,70 @@ const MessageBubble = ({
   onPin,
   onEdit,
   onDelete,
+  onDeleteForMe,
+  onDeleteForEveryone,
+  isDeleting = false,
+  deleteWindowMs = 0,
   onImageClick,
 }) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [showOptionsMenu, setShowOptionsMenu] = useState(false);
+  const [openMenuDownward, setOpenMenuDownward] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(messageData?.message || "");
   const [savingEdit, setSavingEdit] = useState(false);
 
+  const menuContainerRef = useRef(null);
+  const menuRef = useRef(null);
+  const triggerBtnRef = useRef(null);
+
+  const computeMenuDirection = () => {
+    const rect = menuContainerRef.current?.getBoundingClientRect();
+    if (!rect) return false;
+    return rect.top < 170;
+  };
+
+  useEffect(() => {
+    if (showOptionsMenu) {
+      requestAnimationFrame(() => {
+        const firstItem = menuRef.current?.querySelector('[role="menuitem"]');
+        firstItem?.focus();
+      });
+    }
+  }, [showOptionsMenu]);
+
   const msgId = messageData?._id;
-  const isDeleted = !!messageData?.isDeleted;
+  const isDeleted = Boolean(messageData?.deletedForEveryone || messageData?.isDeleted);
   const type = messageData?.messageType || "text";
   const attachment = messageData?.attachment;
   const time = formatTimeAgoOrClock(messageData?.createdAt);
+
+  const createdMs = messageData?.createdAt ? new Date(messageData.createdAt).getTime() : 0;
+  const withinDeleteWindow =
+    !deleteWindowMs || !createdMs || Number.isNaN(createdMs)
+      ? true
+      : Date.now() - createdMs <= deleteWindowMs;
+  const canDeleteForEveryone = Boolean(isOwn && !isDeleted && withinDeleteWindow);
+
+  useEffect(() => {
+    if (!showOptionsMenu) return;
+    const handlePointerDown = (e) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target)) {
+        setShowOptionsMenu(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setShowOptionsMenu(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showOptionsMenu]);
 
   // Group reactions by emoji: { emoji, count, userReacted }
   const reactionBuckets = [];
@@ -84,6 +137,26 @@ const MessageBubble = ({
     }
   };
 
+  const handleDeleteForMeClick = () => {
+    if (!msgId || isDeleting) return;
+    setShowOptionsMenu(false);
+    if (onDeleteForMe) {
+      onDeleteForMe(msgId);
+    } else {
+      onDelete?.(msgId, "me");
+    }
+  };
+
+  const handleDeleteForEveryoneClick = () => {
+    if (!msgId || isDeleting || !canDeleteForEveryone) return;
+    setShowOptionsMenu(false);
+    if (onDeleteForEveryone) {
+      onDeleteForEveryone(messageData);
+    } else {
+      onDelete?.(msgId, "everyone");
+    }
+  };
+
   const renderStatusTicks = () => {
     if (!isOwn || isDeleted || !msgId) return null;
     const status = messageData?.status || "sent";
@@ -118,7 +191,9 @@ const MessageBubble = ({
     <div
       id={msgId ? `msg-${msgId}` : undefined}
       className={`group flex flex-col w-full animate-fade-in-up ${
-        isOwn ? "items-end" : "items-start"
+        showOptionsMenu || showEmojiPicker ? "relative z-50" : "relative z-0"
+      } ${isOwn ? "items-end" : "items-start"} ${
+        isDeleting ? "opacity-60 pointer-events-none" : ""
       }`}
     >
       {/* Sender label in group chats */}
@@ -135,6 +210,13 @@ const MessageBubble = ({
       >
         {/* Message Bubble */}
         <div
+          onContextMenu={(e) => {
+            if (!msgId || isEditing) return;
+            e.preventDefault();
+            setShowEmojiPicker(false);
+            setOpenMenuDownward(computeMenuDirection());
+            setShowOptionsMenu(true);
+          }}
           className={`relative px-3.5 py-2.5 rounded-2xl transition-colors ${
             isDeleted
               ? "bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)] italic"
@@ -295,64 +377,102 @@ const MessageBubble = ({
           </div>
         </div>
 
-        {/* Hover / Tap Action Bar */}
-        {!isDeleted && msgId && (
-          <div className="relative flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowEmojiPicker((v) => !v)}
-              title="React with emoji"
-              aria-label="React with emoji"
-              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <SmilePlus className="w-3.5 h-3.5" strokeWidth={1.8} />
-            </button>
+        {/* Hover / Tap Action Bar + Context Menu */}
+        {msgId && (
+          <div
+            ref={menuContainerRef}
+            className={`relative flex items-center gap-0.5 shrink-0 transition-opacity ${
+              showOptionsMenu || showEmojiPicker || isDeleting
+                ? "opacity-100"
+                : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100"
+            }`}
+          >
+            {!isDeleted && (
+              <>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => {
+                    setShowOptionsMenu(false);
+                    setShowEmojiPicker((v) => {
+                      const next = !v;
+                      if (next) setOpenMenuDownward(computeMenuDirection());
+                      return next;
+                    });
+                  }}
+                  title="React with emoji"
+                  aria-label="React with emoji"
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                >
+                  <SmilePlus className="w-3.5 h-3.5" strokeWidth={1.8} />
+                </button>
 
-            <button
-              type="button"
-              onClick={() => onPin(msgId)}
-              title={messageData?.isPinned ? "Unpin message" : "Pin message"}
-              aria-label={messageData?.isPinned ? "Unpin message" : "Pin message"}
-              className={`p-1.5 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer ${
-                messageData?.isPinned
-                  ? "text-[var(--color-primary)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--color-primary)]"
-              }`}
-            >
-              <Pin className="w-3.5 h-3.5" strokeWidth={1.8} />
-            </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => onPin(msgId)}
+                  title={messageData?.isPinned ? "Unpin message" : "Pin message"}
+                  aria-label={messageData?.isPinned ? "Unpin message" : "Pin message"}
+                  className={`p-1.5 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50 ${
+                    messageData?.isPinned
+                      ? "text-[var(--color-primary)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--color-primary)]"
+                  }`}
+                >
+                  <Pin className="w-3.5 h-3.5" strokeWidth={1.8} />
+                </button>
 
-            {isOwn && type === "text" && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditValue(messageData?.message || "");
-                  setIsEditing(true);
-                }}
-                title="Edit message"
-                aria-label="Edit message"
-                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" strokeWidth={1.8} />
-              </button>
+                {isOwn && type === "text" && (
+                  <button
+                    type="button"
+                    disabled={isDeleting}
+                    onClick={() => {
+                      setShowOptionsMenu(false);
+                      setEditValue(messageData?.message || "");
+                      setIsEditing(true);
+                    }}
+                    title="Edit message"
+                    aria-label="Edit message"
+                    className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                  >
+                    <Pencil className="w-3.5 h-3.5" strokeWidth={1.8} />
+                  </button>
+                )}
+              </>
             )}
 
-            {isOwn && (
-              <button
-                type="button"
-                onClick={() => onDelete(msgId)}
-                title="Delete message"
-                aria-label="Delete message"
-                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.8} />
-              </button>
-            )}
+            {/* Message Options / Deletion Context Menu Trigger */}
+            <button
+              ref={triggerBtnRef}
+              type="button"
+              disabled={isDeleting}
+              onClick={() => {
+                setShowEmojiPicker(false);
+                setShowOptionsMenu((v) => {
+                  const next = !v;
+                  if (next) setOpenMenuDownward(computeMenuDirection());
+                  return next;
+                });
+              }}
+              title="Message options"
+              aria-label="Message options"
+              aria-haspopup="menu"
+              aria-expanded={showOptionsMenu}
+              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+            >
+              {isDeleting ? (
+                <span className="block w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+              ) : (
+                <MoreVertical className="w-3.5 h-3.5" strokeWidth={1.8} />
+              )}
+            </button>
 
             {/* Quick Emoji Reaction Picker Popover */}
-            {showEmojiPicker && (
+            {showEmojiPicker && !isDeleted && (
               <div
-                className={`absolute bottom-8 z-30 flex items-center gap-1 px-2 py-1.5 rounded-full surface-panel ${
+                className={`absolute ${
+                  openMenuDownward ? "top-8" : "bottom-8"
+                } z-30 flex items-center gap-1 px-2 py-1.5 rounded-full surface-panel ${
                   isOwn ? "right-0" : "left-0"
                 }`}
               >
@@ -369,6 +489,62 @@ const MessageBubble = ({
                     {emoji}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {/* Message Deletion Context Menu Popover */}
+            {showOptionsMenu && (
+              <div
+                ref={menuRef}
+                role="menu"
+                aria-label="Message actions"
+                onKeyDown={(e) => {
+                  const items = Array.from(
+                    menuRef.current?.querySelectorAll('[role="menuitem"]') || []
+                  );
+                  if (!items.length) return;
+                  const idx = items.indexOf(document.activeElement);
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    items[(idx + 1) % items.length]?.focus();
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    items[(idx - 1 + items.length) % items.length]?.focus();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setShowOptionsMenu(false);
+                    triggerBtnRef.current?.focus();
+                  }
+                }}
+                className={`absolute ${
+                  openMenuDownward ? "top-8" : "bottom-8"
+                } z-50 min-w-[180px] rounded-xl surface-panel py-1.5 animate-fade-in-scale ${
+                  isOwn ? "right-0" : "left-0"
+                }`}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isDeleting}
+                  onClick={handleDeleteForMeClick}
+                  className="w-full px-3 py-2 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" strokeWidth={1.8} />
+                  <span>Delete for me</span>
+                </button>
+
+                {canDeleteForEveryone && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isDeleting}
+                    onClick={handleDeleteForEveryoneClick}
+                    className="w-full px-3 py-2 text-left text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Ban className="w-3.5 h-3.5 shrink-0" strokeWidth={1.8} />
+                    <span>Delete for everyone</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

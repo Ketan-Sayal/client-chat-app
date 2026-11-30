@@ -26,6 +26,8 @@ export const AuthContextProvider = ({ children }) => {
   const [allUsers, setAllUsers] = useState([]);
   const [groups, setGroups] = useState([]);
   const [storyGroups, setStoryGroups] = useState([]);
+  const [storiesLoading, setStoriesLoading] = useState(false);
+  const hasLoadedStoriesRef = useRef(false);
   const [messages, setMessages] = useState([]);
   const [typingMap, setTypingMap] = useState({});
   const [unreadCounts, setUnreadCounts] = useState({});
@@ -209,11 +211,17 @@ export const AuthContextProvider = ({ children }) => {
   }, [refreshConnections]);
 
   const refreshStories = useCallback(async () => {
+    if (!hasLoadedStoriesRef.current) {
+      setStoriesLoading(true);
+    }
     try {
       const res = await apiClient.get("/api/v1/stories");
       setStoryGroups(res?.data?.data?.storyGroups || []);
+      hasLoadedStoriesRef.current = true;
     } catch (err) {
       console.log("Failed to fetch stories:", err?.message);
+    } finally {
+      setStoriesLoading(false);
     }
   }, []);
 
@@ -428,6 +436,28 @@ export const AuthContextProvider = ({ children }) => {
       }
     };
 
+    const handleGlobalMessageDeleted = ({ message: deletedMsg }) => {
+      if (!deletedMsg) return;
+      if (deletedMsg.group) {
+        refreshGroups();
+        return;
+      }
+      const senderId = deletedMsg.user?._id
+        ? deletedMsg.user._id.toString()
+        : deletedMsg.user?.toString();
+      if (senderId && senderId !== currentUid) {
+        refreshConnections();
+      }
+    };
+
+    const handleGlobalMessageDeletedForMe = ({ groupId, partnerId }) => {
+      if (groupId) {
+        refreshGroups();
+      } else if (partnerId) {
+        refreshConnections();
+      }
+    };
+
     const handleUserTyping = ({ sender, user2Id, groupId, isTyping }) => {
       if (!sender?._id || sender._id.toString() === currentUid) return;
       const key = groupId ? `group:${groupId}` : `user:${user2Id || sender._id}`;
@@ -441,7 +471,14 @@ export const AuthContextProvider = ({ children }) => {
       });
     };
 
-    // Real-time Stories synchronization (create, delete, expire, view, self-view multi-tab)
+    // Real-time Stories synchronization (create, update, reorder, delete, delete-all, expire, view, feed refresh)
+    const sortBucketStories = (list) =>
+      [...list].sort((a, b) => {
+        const posDiff = (a.position ?? 0) - (b.position ?? 0);
+        if (posDiff !== 0) return posDiff;
+        return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+      });
+
     const handleStoryCreated = ({ story }) => {
       if (!story?._id || !story?.user?._id) return;
       if (story.expiresAt && new Date(story.expiresAt).getTime() <= Date.now()) return;
@@ -457,12 +494,12 @@ export const AuthContextProvider = ({ children }) => {
         if (idx >= 0) {
           const existingBucket = next[idx];
           if (existingBucket.stories.some((s) => s._id === story._id)) return prev;
-          const updatedStories = [...existingBucket.stories, enrichedStory];
+          const updatedStories = sortBucketStories([...existingBucket.stories, enrichedStory]);
           next[idx] = {
             ...existingBucket,
             user: story.user,
             stories: updatedStories,
-            hasUnviewed: isOwnStory ? false : true,
+            hasUnviewed: isOwnStory ? false : updatedStories.some((s) => !s.isViewedByMe),
           };
         } else {
           next.push({
@@ -475,6 +512,19 @@ export const AuthContextProvider = ({ children }) => {
 
         return sortStoryBuckets(next);
       });
+    };
+
+    const handleStoryUpdated = ({ story }) => {
+      if (!story?._id) return;
+      const targetId = story._id.toString();
+      setStoryGroups((prev) =>
+        prev.map((bucket) => ({
+          ...bucket,
+          stories: (bucket.stories || []).map((s) =>
+            s._id?.toString() === targetId ? { ...s, ...story, isViewedByMe: s.isViewedByMe } : s
+          ),
+        }))
+      );
     };
 
     const handleStoryDeleted = ({ storyId }) => {
@@ -499,7 +549,44 @@ export const AuthContextProvider = ({ children }) => {
       );
     };
 
-    const handleStoryViewed = ({ storyId, viewer, viewedAt }) => {
+    const handleStoryDeletedAll = ({ userId: targetUid, storyIds }) => {
+      const idSet = Array.isArray(storyIds) ? new Set(storyIds.map(String)) : null;
+      setStoryGroups((prev) =>
+        sortStoryBuckets(
+          prev
+            .map((bucket) => {
+              if (targetUid && bucket.user?._id?.toString() === targetUid.toString()) {
+                return null;
+              }
+              if (idSet) {
+                const remaining = (bucket.stories || []).filter((s) => !idSet.has(s._id?.toString()));
+                if (remaining.length === 0) return null;
+                return { ...bucket, stories: remaining };
+              }
+              return bucket;
+            })
+            .filter(Boolean)
+        )
+      );
+    };
+
+    const handleStoryReordered = ({ userId: ownerUid, orderedIds }) => {
+      if (!ownerUid || !Array.isArray(orderedIds)) return;
+      const orderIndex = new Map(orderedIds.map((id, idx) => [id.toString(), idx]));
+      setStoryGroups((prev) =>
+        prev.map((bucket) => {
+          if (bucket.user?._id?.toString() !== ownerUid.toString()) return bucket;
+          const reordered = [...(bucket.stories || [])].sort((a, b) => {
+            const idxA = orderIndex.has(a._id?.toString()) ? orderIndex.get(a._id.toString()) : 9999;
+            const idxB = orderIndex.has(b._id?.toString()) ? orderIndex.get(b._id.toString()) : 9999;
+            return idxA - idxB;
+          });
+          return { ...bucket, stories: reordered };
+        })
+      );
+    };
+
+    const handleStoryViewed = ({ storyId, viewer, viewedAt, viewsCount }) => {
       if (!storyId || !viewer?._id) return;
       const targetStoryId = storyId.toString();
       setStoryGroups((prev) =>
@@ -510,14 +597,20 @@ export const AuthContextProvider = ({ children }) => {
             stories: bucket.stories.map((s) => {
               if (s._id?.toString() !== targetStoryId) return s;
               const existing = s.viewers || [];
-              if (
-                existing.some(
-                  (v) => (v.user?._id || v.user)?.toString() === viewer._id.toString()
-                )
-              ) {
-                return s;
-              }
-              return { ...s, viewers: [...existing, { user: viewer, viewedAt }] };
+              const alreadyInList = existing.some(
+                (v) => (v.user?._id || v.user)?.toString() === viewer._id.toString()
+              );
+              const nextViewers = alreadyInList
+                ? existing
+                : [{ user: viewer, viewedAt }, ...existing];
+              return {
+                ...s,
+                viewers: nextViewers,
+                viewsCount:
+                  typeof viewsCount === "number"
+                    ? viewsCount
+                    : Math.max((s.viewsCount || 0) + (alreadyInList ? 0 : 1), nextViewers.length),
+              };
             }),
           };
         })
@@ -544,6 +637,10 @@ export const AuthContextProvider = ({ children }) => {
           })
         )
       );
+    };
+
+    const handleStoryFeedRefresh = () => {
+      refreshStories();
     };
 
     // Real-time Connection Events
@@ -698,13 +795,19 @@ export const AuthContextProvider = ({ children }) => {
     socket.on("connection:online", handleConnectionOnline);
     socket.on("connection:offline", handleConnectionOffline);
     socket.on("message-created", handleGlobalMessageCreated);
+    socket.on("message-deleted", handleGlobalMessageDeleted);
+    socket.on("message:deleted:for-me", handleGlobalMessageDeletedForMe);
     socket.on("messages:seen:self", handleMessagesSeenSelf);
     socket.on("user-typing", handleUserTyping);
     socket.on("story:created", handleStoryCreated);
+    socket.on("story:updated", handleStoryUpdated);
     socket.on("story:deleted", handleStoryDeleted);
+    socket.on("story:deleted:all", handleStoryDeletedAll);
+    socket.on("story:reordered", handleStoryReordered);
     socket.on("story:expired", handleStoryDeleted);
     socket.on("story:viewed", handleStoryViewed);
     socket.on("story:viewed:self", handleStoryViewedSelf);
+    socket.on("story:feed:refresh", handleStoryFeedRefresh);
     socket.on("connection:request", handleConnectionRequestSent);
     socket.on("connection:request:received", handleConnectionRequestReceived);
     socket.on("connection:request:accepted", handleConnectionAccepted);
@@ -724,13 +827,19 @@ export const AuthContextProvider = ({ children }) => {
       socket.off("connection:online", handleConnectionOnline);
       socket.off("connection:offline", handleConnectionOffline);
       socket.off("message-created", handleGlobalMessageCreated);
+      socket.off("message-deleted", handleGlobalMessageDeleted);
+      socket.off("message:deleted:for-me", handleGlobalMessageDeletedForMe);
       socket.off("messages:seen:self", handleMessagesSeenSelf);
       socket.off("user-typing", handleUserTyping);
       socket.off("story:created", handleStoryCreated);
+      socket.off("story:updated", handleStoryUpdated);
       socket.off("story:deleted", handleStoryDeleted);
+      socket.off("story:deleted:all", handleStoryDeletedAll);
+      socket.off("story:reordered", handleStoryReordered);
       socket.off("story:expired", handleStoryDeleted);
       socket.off("story:viewed", handleStoryViewed);
       socket.off("story:viewed:self", handleStoryViewedSelf);
+      socket.off("story:feed:refresh", handleStoryFeedRefresh);
       socket.off("connection:request", handleConnectionRequestSent);
       socket.off("connection:request:received", handleConnectionRequestReceived);
       socket.off("connection:request:accepted", handleConnectionAccepted);
@@ -777,6 +886,7 @@ export const AuthContextProvider = ({ children }) => {
         setSelectedGroup,
         storyGroups,
         setStoryGroups,
+        storiesLoading,
         refreshStories,
         typingMap,
         setTypingMap,
